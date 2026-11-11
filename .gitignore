@@ -1,3 +1,7 @@
 /bin/
 /dist/
+# What a plain "go build ./cmd/emmterm" (without -o) writes into the repository root, and go test -c.
+/emmterm
+/emmterm.exe
+*.test
 .DS_Store

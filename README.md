@@ -8,110 +8,319 @@ devices up by name finds them as if the instruments were plugged into this
 computer.
 
 ```sh
-make build
+make build                               # macOS; Linux and Windows: see Platforms
 bin/emmterm run                          # bridge every network endpoint found
 bin/emmterm run --only 'Hydrasynth*'     # only some (name or host glob; * and ? only)
 bin/emmterm browse                       # what is on the network, names quoted
-bin/emmterm list                         # what other apps on this Mac see
+bin/emmterm list                         # what other apps on this computer see
 ```
 
 `run` flags: `--only`, `--local-name` (the session name the Pi shows for us),
-`--grace` (how long a vanished endpoint's port is kept, default 15 s),
-`--include-local` (also bridge services announced from this Mac, normally
-skipped: this Mac's own Network MIDI session, a locally running `emmd`),
-`--log-level`.
+`--grace` (how long the port of an endpoint that is gone from discovery is kept once no
+session to it is up, default 15 s), `--include-local` (also bridge services announced from
+this computer, normally skipped: this Mac's own Network MIDI session, a locally running
+`emmd`), `--log-level`. Every log line starts with a timestamp. `run`, `browse` and `list`
+reject arguments after the flags with the usage text and exit status 2 (`--only JT MINI`
+must be `--only 'JT MINI'`), and so does an `--only` with nothing in it (`--only ''`, which
+would otherwise mean "no filter"); with `--only`, each endpoint it turns away is logged once
+at info level. `emmterm -h` and `emmterm <command> -h` print the usage and exit 0.
 
-Platform: **macOS only for now.** The other platforms are two small seams away
-(see Layout); nothing else is platform-specific.
+## Platforms
+
+| | macOS (arm64, amd64) | Linux (amd64, arm64) | Windows (amd64) |
+|---|---|---|---|
+| Virtual MIDI ports | CoreMIDI | ALSA sequencer, `/dev/snd/seq` | teVirtualMIDI driver |
+| Discovery | the system's DNS-SD | pure-Go mDNS (`internal/mdns`) | pure-Go mDNS |
+| Build | `make build`, on a Mac (cgo) | `make cross`, no cgo | `make cross`, no cgo |
+| Needs | nothing | read/write access to `/dev/snd/seq` | **loopMIDI or rtpMIDI installed** |
+| Tested | against the simulator and a real Pi | in a VM (Ubuntu 24.04, kernel 6.8, arm64) against the simulator | **not run**: compiled, vetted and tested against a fake of the driver |
+
+`make cross` writes `dist/emmterm-linux-amd64`, `-linux-arm64` and
+`-windows-amd64.exe`. **Windows on ARM64 is not supported**: the driver has no ARM64
+build (the x64 build starts there but cannot create ports, and says so). 32-bit
+Linux and Windows are not supported either; `emmterm` says so instead of failing
+obscurely.
+
+**Linux.** Needs `/dev/snd/seq` (`sudo modprobe snd-seq`; usually loaded already) and
+membership of the `audio` group (`usermod -aG audio $USER`, or `SupplementaryGroups=audio`
+in a systemd unit). The kernel allows 64 user clients system-wide, and `emmterm` uses
+one per endpoint (shared with every `aconnect`, Chrome or PipeWire client).
+
+**Windows.** There is no public virtual-MIDI API without a driver, so `emmterm` uses the
+teVirtualMIDI driver that **loopMIDI** or **rtpMIDI** (Tobias Erichsen) installs. It cannot
+bundle it: the SDK licence forbids that. Environment variables (rarely needed):
+`EMMTERM_TEVIRTUALMIDI_DLL` (full path, with backslashes), `EMMTERM_TEVIRTUALMIDI_MAX_SYSEX`
+(bytes, 2 to 1048560; default 1048560, the driver's maximum; larger SysEx is silently
+discarded by the driver), `EMMTERM_TEVIRTUALMIDI_LOG` (`misc,rx,tx,all`, the DLL's own
+diagnostics for DebugView). Updating or disabling loopMIDI/rtpMIDI while `emmterm` runs
+makes its ports die; `emmterm` recreates them, but it keeps the DLL loaded, so quit it
+before updating those programs. [docs/WINDOWS-TESTING.md](docs/WINDOWS-TESTING.md) is the
+plan for the first real test on a Windows machine.
 
 ## How it works
 
 1. **Browse** Bonjour for `_apple-midi._udp`.
-2. For each service create a **virtual CoreMIDI source + destination**, both named
-   exactly the service's instance name.
+2. For each service create a **local virtual MIDI source + destination** (one ALSA client,
+   one teVirtualMIDI port), named exactly the service's instance name.
 3. Run an **AppleMIDI session** per service and pump bytes both ways, SysEx
    included. If the session drops it is redialled (re-resolving the name first,
    since a host can change address), and the local port stays, so apps never lose it.
+   The port of an endpoint that has gone from discovery is kept for as long as its
+   session is up (the session proves the endpoint is there). `--grace` is counted from the
+   moment the endpoint is gone and no session to it is up, and starts again in full when a
+   session ends. Exception: if the same address and control port is announced under
+   another name (the alias was changed on the mainframe), the old name is not kept: its
+   port and session end after `--grace`, and the new name gets its own port.
 
 macOS's built-in Network MIDI session cannot do this: CoreMIDI documents it as a
 singleton representing *one* source/destination pair, named by Apple (on this
 Mac: "Network RTP Session 2 …").
 
+Other behaviour worth knowing:
+
+- Notes still held when a session ends (the Pi says goodbye or goes silent, redial, the
+  endpoint is removed, Ctrl-C) are switched off locally with Note Off, so nothing sticks in
+  a local synth. (A lost Note Off *inside* a live session is not covered: see "What has not".)
+- A local port that cannot be created (driver busy, name still in use while Windows
+  finishes closing the old port, …) is retried every 0.5 to 10 s while the endpoint is
+  announced; the first failure is logged at error level, repeats at debug. A port whose
+  operating-system side dies (driver unloaded, sequencer gone) is recreated automatically.
+- Ctrl-C, SIGTERM and SIGHUP (closing the terminal window, a dropped ssh session) close the
+  ports concurrently, with a 20 s limit, and say goodbye to the endpoints; a second Ctrl-C or
+  SIGTERM exits at once, and a second SIGHUP is ignored (a closing terminal often sends two).
+  SIGHUP is left alone if `emmterm` was started with it ignored (`nohup emmterm run &`
+  survives its terminal, and then ends only on SIGINT or SIGTERM). A background job of a
+  non-interactive shell starts with SIGINT ignored; there only SIGTERM and the 20 s limit end
+  the shutdown.
+- SysEx from local applications goes to the network in pieces of at most 16 KiB, each with
+  its own write deadline, so a large dump survives a slow link. A send that still fails is
+  counted (`Status.RxDropped`) and logged as a warning: the first at once, then at most one
+  line per 10 s with the count.
+- `cannot connect` is a warning for the first failed attempt of a run, later repeats are
+  debug lines, plus one reminder every 10 minutes while the endpoint stays listed but dead.
+- **Renaming an endpoint** (changing its alias on the mainframe) shows up as a new port; the
+  old name's port is removed after `--grace`. Two endpoints that swap names are followed
+  too: the session that now goes to the endpoint carrying the other name is ended (the log
+  says "session ended: the endpoint it went to is announced under another name now") and
+  each name dials its own endpoint again, so MIDI never goes to the wrong instrument through
+  a port that carries the right name. On Linux and Windows a name keeps the spelling it
+  was first seen with while its announcers still announce it: a rename that only changes
+  letter case is taken at once when the host says goodbye to the old name first (Avahi
+  does), and otherwise, for a host with two network cards that renames without a goodbye on
+  either, only when the old announcement lapses (up to 75 minutes, or restart `emmterm`).
+  On macOS a rename that only changes upper and
+  lower case (`JT MINI` to `Jt Mini`) is **not noticed**: the system DNS-SD keeps the old
+  spelling (also after `emmterm` is restarted). Rename the alias to something else, wait a
+  few seconds, then to the spelling you want. Linux and Windows treat it as an ordinary rename.
+
 ## How names stay exact
 
 | Risk | What happens |
 |---|---|
-| mDNS libraries mangle names | A pure-Go library returned only 10 of 15 test names intact: non-ASCII and backslashes were corrupted (`Müller` became `M195188ller`). So discovery uses the system's own DNS-SD API, which returns raw UTF-8. |
-| Normalisation, truncation, decoration | The Bonjour instance name goes to CoreMIDI unmodified: no prefix, trimming or Unicode normalisation (NFC and NFD forms both survive). |
-| Apps lose the device after a restart | Each endpoint gets a deterministic `kMIDIPropertyUniqueID` derived from its name, so DAWs and tools that store a reference find it again. |
-| mDNS flaps | A vanished endpoint keeps its port for `--grace`. |
+| mDNS libraries mangle names | A pure-Go library returned only 10 of 15 test names intact: non-ASCII and backslashes were corrupted (`Müller` became `M195188ller`). So macOS uses the system's DNS-SD, and Linux and Windows use `internal/mdns`, which keeps every DNS label as raw bytes: all 18 names of `internal/namematrix` came out byte-for-byte against a real Avahi. |
+| Normalisation, truncation, decoration | The Bonjour instance name goes to the port unmodified: no prefix, trimming or Unicode normalisation (NFC and NFD forms both survive). |
+| Apps lose the device after a restart | macOS: each endpoint gets a deterministic `kMIDIPropertyUniqueID` derived from its name, so DAWs that store a reference find it again. Linux and Windows have no such identity; apps match by name. |
+| mDNS flaps | An endpoint that has gone from discovery keeps its port as long as its session is up, and for `--grace` after that (not if it was renamed). |
 | Two services with one name | Bonjour/Avahi rename the second (`Name (2)` / `Name #2`), after which the name on the wire is no longer the intended one. `emmterm` logs a warning when a name ends like that. The real fix is unique names on the mainframe (its per-port alias). |
+| Names the platform cannot carry | See below. These are limits of the operating system, not of `emmterm`; USB devices are subject to the same ones. |
+
+**Linux.** The ALSA client name and its single port are both the endpoint name. A name over
+63 bytes is refused (never truncated). `aconnect -l` pads *port* names to 16 characters for
+display. Wine and PipeWire's ALSA bridge rewrite port names by design (Wine shows
+`Name - Name` or the port name cut to 31 bytes, PipeWire replaces `.` and non-ASCII
+characters): that is those programs, not the port.
+
+**Windows.** The legacy Windows MIDI API (WinMM, used by most MIDI software and by
+Chrome/Edge Web MIDI) stores a device name in 31 UTF-16 code units. A longer name is cut
+for those programs, **for every MIDI driver including USB devices**; software written for
+Windows therefore already sees the same cut name for a long-named USB synth. `emmterm`
+hands the driver the full name (programs using the newer APIs see it) and logs a WARN
+with the name WinMM will show. Two endpoints whose first 31 units are equal look identical
+to WinMM programs (logged). The characters `\ / < > " : | ? *` cannot appear in a driver
+port name and are replaced with `-` (logged); two names that become identical that way
+cannot both have a port (the second is refused with an error naming both).
 
 `internal/namematrix` is the list of names every hop is tested against
 (composed and decomposed umlauts, typographic apostrophe, emoji, backslash, slash,
 the 63-byte DNS-SD limit, …).
 
+## Discovery and firewalls
+
+The pure-Go discoverer asks in two ways at once, because each can be blocked on its own:
+legacy-unicast queries from an ephemeral port (answered straight back to us; blocked by
+a default-deny inbound firewall, as on Linux with `ufw`, unless UDP source port 5353 is
+allowed) and ordinary multicast on UDP port 5353 (blocked by the default Windows
+Firewall until you allow `emmterm` on private networks; it asks once). Either one is enough
+to find endpoints; with only the first, new endpoints are noticed within about 30 s and silent
+departures after about 2 minutes, and Avahi cuts such replies at 512 bytes, so a very long
+list may be incomplete (15 or 16 of the 18 test names). With both, an endpoint whose host
+disappears without saying goodbye (power cut, cable pulled) is usually reported gone within
+about 2 minutes, but can stay for up to about 15 minutes when the host died right after
+answering one of the five-minute polls of the first way: that long hold is what keeps a host
+that only answers those polls (an iPhone's Network MIDI session, say) from dropping out
+between two of them. A host that was away longer than its records live is reported gone
+(after `--grace` its port closes) and is looked for every 30 s, so it comes back within about
+30 s of being reachable; adding or removing an interface alias or secondary address does not
+interrupt any endpoint. The Mainframe's second network card answers late on the real LAN, so
+an endpoint is reported once more when its second address arrives; a renumbered host's old
+address can stay in the address list for up to about 2 minutes (up to about 15 minutes if the
+host answers only the polls and does not announce its move). A host that answers only the
+polls but also announces itself on multicast without answering multicast questions can be
+reported gone for up to about 3 minutes now and then; that is not what hosts that follow the
+protocol do. At most 512 instances are tracked at a time (junk announced by a hostile host
+cannot fill the memory). A host's addresses are listed IPv4 on the subnet of the interface it
+was heard on first (the address `emmterm` dials), then its other IPv4 addresses, then IPv6.
+`emmterm browse` shows which interfaces are asked and says so on stderr
+if nothing answered. IPv4 only. On Linux a process can join the multicast group on at most
+`net.ipv4.igmp_max_memberships` (default 20) interfaces; beyond that an interface is served
+by the first way only (logged, naming the sysctl). Adding an interface alias is harmless on
+Linux and macOS; on Windows, NetBSD, OpenBSD and DragonFly BSD, where the group is joined by
+address, the first address of an interface changing makes the discoverer rejoin it.
+
 ## What has been verified
 
-- **Names and data flow, against the mainframe simulator**, observed by an
-  independent CoreMIDI client: all four simulated instruments appeared with
-  names identical to the network names; a keyboard arpeggio and drum pattern
-  arrived on the virtual sources; a note sent into "Sim Synth" came back as the
-  simulator's CC 74 reply; a 3002-byte SysEx sent to "Sim Sampler" arrived at the
-  mainframe as one message, 3002 bytes, none dropped.
-- **Names and sessions, against a real Pi** (`emm-2.local`): its endpoints were
-  discovered with correct names, addresses and ports, appeared as local ports
-  with identical names, and all AppleMIDI sessions established. No MIDI was sent
-  to the real instruments.
-- Unit and loopback tests (`make check`, race detector on): name fidelity through
-  CoreMIDI and Bonjour, the engine against a real RTP-MIDI server on loopback
-  (both directions, 3000- and 5000-byte SysEx, redial after a restart, address
-  refresh, grace period, shutdown).
+- **macOS, against the mainframe simulator**, observed by an independent CoreMIDI client:
+  all four simulated instruments appeared with names identical to the network names; a
+  keyboard arpeggio and drum pattern arrived on the virtual sources; a note sent into
+  "Sim Synth" came back as the simulator's CC 74 reply; a 3002-byte SysEx sent to
+  "Sim Sampler" arrived at the mainframe as one message, none dropped.
+- **macOS, against a real Pi** (`emm-2.local`): its endpoints were discovered with correct
+  names, addresses and ports, appeared as local ports with identical names, and all
+  sessions established. No MIDI was sent to the real instruments.
+- **Linux, in a VM** (Ubuntu 24.04, kernel 6.8, arm64, real ALSA sequencer and Avahi) against
+  the simulator: pure-Go discovery found the four endpoints; they appeared as ALSA clients
+  named exactly like the endpoints (`/proc/asound/seq/clients`, `aconnect -l`, `aseqdump`);
+  notes, a control change and SysEx of 3000, 8000 and 40000 bytes arrived byte-identical in
+  both directions (routed through the mainframe from one port to another); the ports vanish
+  on Ctrl-C and on `kill -9`; after the simulator restarts the sessions redial and the
+  ports stay. A subscriber that stopped reading does not stop the others.
+- **Pure-Go discovery** against a real network: this Mac's LAN (same seven services as
+  the system discoverer and `dns-sd`, with mDNSResponder sharing port 5353) and Avahi
+  (all 18 matrix names, found in about a second, removed one second after a goodbye).
+- Unit and loopback tests (`make check`, race detector on): name fidelity, the engine against
+  a real RTP-MIDI server on loopback, the mDNS state machine against a fake network and
+  clock (fuzzed decoder; hostile-input, wake-from-sleep, interface-change and firewall
+  scenarios), the ALSA wire layouts and MIDI codec against the C compiler and libasound
+  (800,000 random streams), the Windows port logic against a fake driver DLL.
 
 ## What has not
 
+- **Anything on Windows at run time.** That the DLL exports what the code calls, that the
+  driver accepts the largest SysEx limit and long names, what Chrome shows, the firewall
+  behaviour: all unverified. The Windows-only code is compiled and vetted for `windows/amd64`
+  only. The first real test is [docs/WINDOWS-TESTING.md](docs/WINDOWS-TESTING.md).
+- Linux on amd64 (compiled and vetted, never executed) and kernels other than 6.8;
+  no third-party application (Chrome, RtMidi, JUCE, Ardour, Wine, PipeWire) was run against
+  the Linux ports. The copied mainframe test `internal/rtpmidi`
+  `TestClientCloseReturnsQueuedSysexBudget` fails on Linux when the process runs on one CPU
+  (`GOMAXPROCS=1`): its burst of twelve 20 KB messages overflows the default UDP receive
+  buffer of 208 KB. It is the mainframe's code, left as copied; fix it there.
+- A real iPhone or iPad Network MIDI session was not seen by the pure-Go discoverer (a model
+  of one, answering only the polls, is tested against a fake clock). Windows, NetBSD, OpenBSD
+  and DragonFly BSD, which join the multicast group by address, were only compiled.
 - **Real vendor patch/librarian software.** This is the actual goal and the real
   acceptance test. It also tells which kind of tool each one is:
   - Tools that enumerate OS MIDI ports and match by name will work.
   - Tools that talk to the USB device directly (vendor driver, libusb) **can never
     see a virtual port.**
-- Names the Pi derives (e.g. `L6 L6 MIDI I/O Port`) may differ from the name macOS
+- Names the Pi derives (e.g. `L6 L6 MIDI I/O Port`) may differ from the name the OS
   would give the same instrument over USB. If a tool expects a different name, set
   the port's alias on the mainframe; `emmterm` mirrors whatever it is called.
-- A real instrument plugged into this Mac **and** bridged from the Pi appears twice
-  under one name (a Circuit Tracks is both on this Mac's USB and on your Pi).
-  Use `--only` to choose.
-- Running under `launchd` / at login: macOS 15+ Local Network privacy may block
-  Bonjour for a bare binary. From Terminal it works. If a launch agent is blocked,
-  wrap the binary in a minimal `.app` with `NSLocalNetworkUsageDescription` and
-  `NSBonjourServices = [_apple-midi._udp]`.
-- The mainframe has no RTP-MIDI recovery journal: a lost UDP packet can corrupt a
-  large SysEx dump. Use wired Ethernet for patch transfers.
+- A real instrument plugged into this computer **and** bridged from the Pi appears twice
+  under one name. Use `--only` to choose.
+- macOS 15+ Local Network privacy may block Bonjour for a bare binary running under
+  `launchd`. From Terminal it works. If a launch agent is blocked, wrap the binary in a
+  minimal `.app` with `NSLocalNetworkUsageDescription` and `NSBonjourServices = [_apple-midi._udp]`.
+- The mainframe has no RTP-MIDI recovery journal, and the copied client does not release
+  notes when a UDP packet is lost: a lost Note Off inside a live session can stick, and a
+  lost packet can corrupt a large SysEx dump. Use wired Ethernet for patch transfers.
+  (Upstream fix, for the mainframe repo: in `rtpmidi.Dial` set `c.l.releaseOnLoss =
+  cfg.ReleaseNotesOnLoss`, and deliver the notes released at shutdown through `OnMIDI`.)
 - The virtual ports exist only while `emmterm run` is running.
-- Windows and Linux; a GUI.
+- A GUI.
+
+### Linux limits worth knowing
+
+- **Output towards applications is paced.** Before each 256-byte SysEx chunk, and before
+  plain events whenever an application's input queue is getting full (a burst, or events
+  right behind a dump), the port checks that every subscribed application has room and waits
+  for it. A reader that keeps up never waits. A reader that is slow but keeps reading is
+  waited for, chunk after chunk: the 30 s limit is **per write** (one SysEx message, one
+  event), not per stream, so a sustained stream is throttled to the speed of the slowest
+  reader that is still alive, and while a write waits, later MIDI for that instrument, to
+  every subscriber, and the end of the session wait too (a 40 KB dump to a reader that needs
+  3 ms per UMP event holds the port for 21 s; 600 MIDI clocks 12.5 ms apart to a reader that
+  frees one cell per 100 ms took 43 s). When the 30 s of one write run out the log says so
+  and the rest of that write is sent without waiting (what the application cannot take is
+  lost). An application that has stopped reading is waited for 3 s once for SysEx or a burst,
+  250 ms for a single live event, then skipped (looked at again after 30 s, or as soon as it
+  reads). A burst of plain events skips an application that live events have already given
+  up on at once, so it loses that burst; only SysEx keeps the 3 s for it. A shutdown or a
+  redial waits at most 10 s for a write that is being paced, then closes the port anyway,
+  which ends the wait. Applications that opt into UMP (JUCE 8, PipeWire with UMP,
+  `aseqdump -u`) need about four times the queue space; that is accounted for.
+- The pacing is blind to other ports: an application has one input queue for all its
+  subscriptions, so plain events from another port (or any other client) arriving during a
+  dump can still overflow it, and the kernel then discards the whole queue. A few cells of
+  headroom and a look every 8 events while a queue is nearly full reduce this; an application
+  that was not yet known to the port (it connected a moment ago) is protected from the next
+  64 events on.
+- Subscribers that are kernel clients are not paced, and neither is anything behind them.
+  Hardware MIDI interface bridges and `snd-virmidi` have a 4096-byte buffer that overflows
+  silently, so a SysEx dump over about 4 KB routed to one with `aconnect` arrives truncated.
+  `Midi Through` itself has no buffer, but it forwards unpaced into whatever is subscribed to
+  it, so an application reached through Midi Through is not paced and can lose a dump even if
+  it reads fast; subscribe such applications directly to the `emmterm` port.
+- **SysEx from applications** is reassembled per sender and forwarded as a whole `F0 … F7`
+  message when the `F7` arrives (up to 1 MiB; an unfinished message is dropped after 5 s
+  idle). Unfinished messages are also bounded in memory: 4 MiB per sending client (the kernel
+  verifies the client number but not the port number, so one client can look like 256
+  senders), 32 MiB and 256 messages in total; beyond that the oldest unfinished message of
+  the client holding the most is dropped, counted in `RxDropped`, with at most one log
+  warning per 10 s. A single SysEx *event* sent to a port is limited by the kernel to 55,972
+  bytes (applications must cut larger messages into several events; RtMidi does).
+- Drops of events a subscriber could not take are visible only in the log (one WARN at the
+  first, then at most one per 10 s with the count).
 
 ## Layout
 
 ```
 cmd/emmterm            thin main: flags, logging, signals
-internal/terminal      the engine: per-endpoint bridge, redial, grace period; no UI, no platform code
-internal/discover      Discoverer interface; macOS implementation on the system DNS-SD API
-internal/vport         VirtualBackend/Port interfaces; macOS implementation on CoreMIDI
+internal/terminal      the engine: per-endpoint bridge, redial, retry, grace period; no UI, no platform code
+internal/discover      Discoverer interface; macOS: system DNS-SD (cgo); elsewhere: adapter for internal/mdns
+internal/mdns          pure-Go mDNS/DNS-SD browser (Linux, Windows; macOS without cgo)
+internal/vport         Backend/Port interfaces; CoreMIDI, ALSA sequencer, teVirtualMIDI; a stub for the rest
+internal/seqevent      MIDI bytes <-> ALSA sequencer events (checked against libasound)
 internal/namematrix    names every hop must carry verbatim
 internal/rtpmidi, midi COPIED from the mainframe (see below); do not edit
+docs/                  WINDOWS-TESTING.md
 ```
 
 The platform seams are `internal/discover` and `internal/vport`; both select the
-implementation by file name (`_darwin.go`, `_other.go`), so `go build` needs no
-tags. A GUI is another front end over `internal/terminal` (an in-process toolkit
+implementation by build constraints, so a plain `go build` on each OS needs no tags.
+A GUI is another front end over `internal/terminal` (an in-process toolkit
 or a separate process over a local API); none of the engine changes.
 
 ## Development
 
 ```sh
-make check            # gofmt, vet, race-detector tests
+make check            # gofmt, vet for every platform, race-detector tests
+make cross            # release binaries for Linux and Windows into dist/
+make vet-cross        # static checks of all platforms from one machine
 make sync-rtpmidi     # refresh the copied protocol code from ../esbens-midi-mainframe
 ```
+
+`make vet-cross` is what keeps the Linux and Windows code compiling when only a Mac is at
+hand; it cannot run it. Linux tests that talk to the real ALSA sequencer and compare against
+libasound need a Linux box with `gcc`, `libasound2-dev` and `alsa-utils` (they skip
+otherwise). `make check` on a Mac also runs the pure-Go discovery tests without cgo, which
+the cgo build skips. The tests that create real CoreMIDI endpoints take a lock
+(`$TMPDIR/emmterm-vport-test.lock`) so that two test processes at once cannot see each
+other's ports; the signal tests skip themselves when the signal was inherited as ignored
+(`nohup`, a background job); `TestCitedTestNamesExist` checks that every test named in a
+comment or document exists, in the project's own files (not `vendor/`, `testdata/` or a nested
+module). The real-network tests (`EMMTERM_NET_TESTS=1`, against Avahi or this machine's LAN)
+publish services on the network they run on, so do not run two such runs at once on one LAN.
 
 **The RTP-MIDI code is copied, not shared.** Client and server must speak exactly
 the same protocol, so there is one implementation, the mainframe's. `make sync-rtpmidi`

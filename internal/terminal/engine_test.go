@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -51,10 +52,18 @@ func (f *fakeDisc) setResolve(fn func(string) (discover.Endpoint, error)) {
 type fakePort struct {
 	name string
 
-	mu       sync.Mutex
-	received []byte // what Emit delivered, i.e. what local apps would read
-	handler  func([]byte)
-	closed   bool
+	mu        sync.Mutex
+	received  []byte // what Emit delivered, i.e. what local apps would read
+	handler   func([]byte)
+	closing   bool
+	closed    bool
+	closeHook func()               // runs in Close before the name is released; may block
+	emitHook  func(b []byte) error // runs first in Emit; an error refuses the bytes
+
+	// Liveness, for the ones a backend hands out as livePort.
+	done    chan struct{}
+	dieOnce sync.Once
+	dieErr  error
 }
 
 func (p *fakePort) Name() string { return p.name }
@@ -64,12 +73,42 @@ func (p *fakePort) Emit(b []byte) error {
 	if p.closed {
 		return errors.New("closed")
 	}
+	if p.emitHook != nil {
+		if err := p.emitHook(b); err != nil {
+			return err
+		}
+	}
 	p.received = append(p.received, b...)
 	return nil
 }
 func (p *fakePort) OnReceive(fn func([]byte)) { p.mu.Lock(); p.handler = fn; p.mu.Unlock() }
 func (p *fakePort) Stats() vport.Stats        { return vport.Stats{} }
-func (p *fakePort) Close() error              { p.mu.Lock(); p.closed = true; p.mu.Unlock(); return nil }
+
+// Close releases the name only when it has finished, as the Windows driver does:
+// a Create of the same name while it runs is a duplicate.
+func (p *fakePort) Close() error {
+	p.mu.Lock()
+	p.closing = true
+	hook := p.closeHook
+	p.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	return nil
+}
+
+// die plays the part of the OS side of the port dying by itself.
+func (p *fakePort) die(err error) {
+	p.dieOnce.Do(func() {
+		p.mu.Lock()
+		p.dieErr = err
+		p.mu.Unlock()
+		close(p.done)
+	})
+}
 
 // inject plays the part of a local application sending to the port.
 func (p *fakePort) inject(b []byte) {
@@ -88,27 +127,75 @@ func (p *fakePort) isClosed() bool {
 	defer p.mu.Unlock()
 	return p.closed
 }
-
-type fakeBackend struct {
-	mu      sync.Mutex
-	ports   map[string]*fakePort
-	created int
+func (p *fakePort) isClosing() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closing
 }
 
-func newFakeBackend() *fakeBackend { return &fakeBackend{ports: map[string]*fakePort{}} }
+// livePort is a fakePort that implements vport.Liveness.
+type livePort struct{ *fakePort }
+
+func (p livePort) Done() <-chan struct{} { return p.done }
+func (p livePort) Err() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.dieErr
+}
+
+type fakeBackend struct {
+	mu       sync.Mutex
+	ports    map[string]*fakePort   // the latest port of each name
+	all      map[string][]*fakePort // every port ever made, by name
+	attempts map[string]int         // Create calls per name, failed ones included
+	created  int
+	live     bool // hand out ports that implement vport.Liveness
+	fold     bool // names that differ only in letter case are the same name (a case-insensitive driver)
+
+	// createHook runs first in Create (n counts that name's calls, from 1) and
+	// may fail it or block it; afterCreate runs on every port made.
+	createHook  func(name string, n int) error
+	afterCreate func(p *fakePort)
+}
+
+func newFakeBackend() *fakeBackend {
+	return &fakeBackend{ports: map[string]*fakePort{}, all: map[string][]*fakePort{}, attempts: map[string]int{}}
+}
 
 func (b *fakeBackend) Create(name string) (vport.Port, error) {
+	b.mu.Lock()
+	b.attempts[name]++
+	n, hook := b.attempts[name], b.createHook
+	b.mu.Unlock()
+	if hook != nil {
+		if err := hook(name, n); err != nil {
+			return nil, err
+		}
+	}
 	if err := vport.CheckName(name); err != nil {
 		return nil, err
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if p, dup := b.ports[name]; dup && !p.isClosed() {
-		return nil, vport.ErrDuplicate
+	for _, p := range b.all {
+		for _, q := range p {
+			if !q.isClosed() && (q.name == name || b.fold && strings.EqualFold(q.name, name)) {
+				b.mu.Unlock()
+				return nil, vport.ErrDuplicate
+			}
+		}
 	}
-	p := &fakePort{name: name}
+	p := &fakePort{name: name, done: make(chan struct{})}
 	b.ports[name] = p
+	b.all[name] = append(b.all[name], p)
 	b.created++
+	live, after := b.live, b.afterCreate
+	b.mu.Unlock()
+	if after != nil {
+		after(p)
+	}
+	if live {
+		return livePort{p}, nil
+	}
 	return p, nil
 }
 func (b *fakeBackend) Close() error { return nil }
@@ -117,7 +204,22 @@ func (b *fakeBackend) port(name string) *fakePort {
 	defer b.mu.Unlock()
 	return b.ports[name]
 }
+func (b *fakeBackend) portsOf(name string) []*fakePort {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]*fakePort(nil), b.all[name]...)
+}
 func (b *fakeBackend) createdCount() int { b.mu.Lock(); defer b.mu.Unlock(); return b.created }
+func (b *fakeBackend) attemptsFor(name string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.attempts[name]
+}
+func (b *fakeBackend) setCreateHook(fn func(string, int) error) {
+	b.mu.Lock()
+	b.createHook = fn
+	b.mu.Unlock()
+}
 
 // ---- a real AppleMIDI endpoint on loopback --------------------------------------
 
@@ -179,7 +281,9 @@ type harness struct {
 func start(t *testing.T, cfg Config) *harness {
 	t.Helper()
 	h := &harness{t: t, fd: newFakeDisc(), fb: newFakeBackend(), done: make(chan error, 1)}
-	cfg.Log = quiet()
+	if cfg.Log == nil {
+		cfg.Log = quiet()
+	}
 	if cfg.Backoff == nil {
 		cfg.Backoff = fastBackoff
 	}
@@ -303,7 +407,8 @@ func TestPortNamesAreVerbatim(t *testing.T) {
 
 func TestRemovedEndpointKeepsItsPortForAGracePeriod(t *testing.T) {
 	r := startRemote(t, "Flappy", 0)
-	h := start(t, Config{Grace: 400 * time.Millisecond})
+	const grace = 400 * time.Millisecond
+	h := start(t, Config{Grace: grace})
 	ep := endpointFor("Flappy", r.ctrl)
 	h.fd.events <- discover.Event{Kind: discover.Added, Endpoint: ep}
 	h.waitState("Flappy", Connected)
@@ -321,10 +426,17 @@ func TestRemovedEndpointKeepsItsPortForAGracePeriod(t *testing.T) {
 		t.Errorf("status after a flap = %+v, want still connected on the first session", s)
 	}
 
-	// Gone for good: the port goes after the grace period, not before.
+	// Gone for good: the endpoint stops answering and stops being announced. The
+	// port goes after the grace period, not before. (While the session is still up
+	// it would stay: see TestPortStaysWhileTheSessionIsUp.)
+	r.srv.Close()
+	h.waitState("Flappy", Waiting)
+	gone := time.Now()
 	h.fd.events <- discover.Event{Kind: discover.Removed, Endpoint: ep}
 	time.Sleep(100 * time.Millisecond)
-	if p.isClosed() {
+	// Only an early close is wrong. A test goroutine that was descheduled past the
+	// grace period finds the port rightly gone: then the clock says nothing.
+	if closed := p.isClosed(); closed && time.Since(gone) < grace {
 		t.Fatal("port removed before the grace period ended")
 	}
 	waitFor(t, "the port to be removed", p.isClosed)

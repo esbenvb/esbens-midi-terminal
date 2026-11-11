@@ -4,13 +4,43 @@ package vport
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 
 	"emmterm/internal/namematrix"
 )
 
+// holdTheSystemMIDIServer makes the test the only one, in any process, that is
+// creating ports: these tests count what CoreMIDI reports system-wide (before
+// and after, or the unique IDs it hands out for a fixed name), so another copy
+// of them running at the same time (two terminals, an IDE runner next to
+// make check, parallel worktrees) makes them report a duplicate or a different ID
+// that looks like a name-fidelity bug. The lock is released after the test's
+// cleanups that came later, the closing of its backend and so of its ports.
+func holdTheSystemMIDIServer(t *testing.T) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(os.TempDir(), "emmterm-vport-test.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("lock file: %v", err)
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		f.Close()
+		t.Fatalf("locking %s: %v", f.Name(), err)
+	}
+	t.Cleanup(func() { f.Close() }) // closing the file releases the lock
+}
+
 func newTestBackend(t *testing.T) Backend {
 	t.Helper()
+	holdTheSystemMIDIServer(t)
 	b, err := NewBackend("emmterm-vport-test")
 	if err != nil {
 		t.Fatalf("NewBackend: %v", err)

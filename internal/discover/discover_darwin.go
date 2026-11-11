@@ -7,6 +7,19 @@ package discover
 // pure-Go mDNS library was tried first and corrupted every non-ASCII name and
 // every backslash (see internal/namematrix).
 //
+// Known limit (second review, finding c12): when an endpoint is renamed to a
+// spelling that differs from the old one only in letter case ("JT MINI" to
+// "Jt Mini"), mDNSResponder treats the two as one service and keeps reporting
+// the old spelling, so no Removed or Added arrives and the local port keeps the
+// old case. Seen with this discoverer and with dns-sd -B against a local
+// registration, and by the review with a remote announcer whose goodbye and
+// new-case announcement come within a second, as Avahi's do. A fresh browse, dns-sd
+// -L and dns-sd -Q for the new spelling all answer with the old one while the new
+// one is registered, so the cache, not this file, holds it, and re-browsing or
+// resolving cannot see through it. A rename that changes more than case is
+// reported as usual (Removed, Added), and so is a case change made by going
+// through another name with a few seconds between the two renames.
+//
 // All DNS-SD operations share one serial dispatch queue; their callbacks run
 // there and only copy data and hand off to Go, never block. Callbacks reach Go
 // through integer tokens looked up in a registry (never Go pointers), so a late

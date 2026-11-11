@@ -19,9 +19,6 @@ import (
 // ServiceType is the DNS-SD service type of AppleMIDI endpoints.
 const ServiceType = "_apple-midi._udp"
 
-// ErrUnsupported is returned by New on platforms without an implementation yet.
-var ErrUnsupported = errors.New("discover: Bonjour discovery is not supported on this platform")
-
 // ErrNotFound is returned by Resolve when the service cannot be resolved.
 var ErrNotFound = errors.New("discover: service not found")
 
@@ -31,7 +28,12 @@ type Endpoint struct {
 	Name string
 	// Host is the mDNS host name the service runs on ("emm.local.").
 	Host string
-	// Addrs are the host's addresses, IPv4 first.
+	// Addrs are the host's addresses, the likeliest to be reachable first: with
+	// the pure-Go browser, IPv4 addresses inside a subnet of an interface the
+	// service was heard on come first, then other IPv4 addresses (an alias, VPN
+	// or bridge address of the same host), then IPv6 ones, each group in numeric
+	// order; the macOS system browser lists IPv4 first in arrival order. The
+	// order says nothing about whether an address can actually be reached.
 	Addrs []netip.Addr
 	// Port is the AppleMIDI control port (the data port is Port+1).
 	Port int
@@ -43,8 +45,10 @@ type Endpoint struct {
 	TXT map[string]string
 }
 
-// Target returns the host to dial for this endpoint: the first IPv4 address,
-// else any other address (IPv6 link-local ones carry their zone).
+// Target returns the host to dial for this endpoint: the first IPv4 address
+// (with the pure-Go browser, the first one in the subnet of an interface the
+// service was heard on, if any), else the first address (then an IPv6 one;
+// link-local ones carry their zone).
 func (e Endpoint) Target() (host string, ok bool) {
 	for _, a := range e.Addrs {
 		if a.Is4() {
