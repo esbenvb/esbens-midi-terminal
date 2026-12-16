@@ -284,6 +284,13 @@ address, the first address of an interface changing makes the discoverer rejoin 
   lost packet can corrupt a large SysEx dump. Use wired Ethernet for patch transfers.
   (Upstream fix, for the mainframe repo: in `rtpmidi.Dial` set `c.l.releaseOnLoss =
   cfg.ReleaseNotesOnLoss`, and deliver the notes released at shutdown through `OnMIDI`.)
+- **macOS limits how much a virtual port may send to applications: about 100 KB per ten seconds**
+  (measured on 27.2). Beyond that it silently throws away everything the port sends, for as long as
+  more keeps coming, so a Circuit Tracks pack download used to stop after 95 KB. `emmterm` therefore
+  sends the first 16 KB of a dump at once and the rest at 7.9 KB/s (`internal/vport/cm_pace.go`):
+  a 5 MB pack takes about eleven minutes. Notes and clock do not wait for it. Applications that can
+  use the router's own USB port directly do not have this limit. Sending *to* an instrument is not
+  affected.
 - The virtual ports exist only while `emmterm run` is running.
 - A GUI.
 

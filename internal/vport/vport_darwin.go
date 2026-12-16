@@ -120,7 +120,6 @@ static void vpInfo(uint32_t ep, char *name, int nameLen, char *disp, int dispLen
 import "C"
 
 import (
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -182,6 +181,7 @@ func (b *cmBackend) Create(name string) (Port, error) {
 		return nil, fmt.Errorf("vport: creating %q: OSStatus %d", name, int(st))
 	}
 	p.src, p.dst = uint32(src), uint32(dst)
+	p.out = newCMPacer(p.emitNow)
 	p.srcUID = assignUID(p.src, name, "source")
 	p.dstUID = assignUID(p.dst, name, "destination")
 
@@ -234,6 +234,7 @@ type cmPort struct {
 	done    chan struct{}
 	dropped atomic.Uint64
 	once    sync.Once
+	out     *cmPacer // macOS silences a source that sends too much: see cm_pace.go
 }
 
 func (p *cmPort) Name() string { return p.name }
@@ -250,15 +251,12 @@ func (p *cmPort) Stats() Stats {
 	return Stats{RxDropped: p.dropped.Load(), SourceUID: p.srcUID, DestinationUID: p.dstUID}
 }
 
-func (p *cmPort) Emit(b []byte) error {
-	if len(b) == 0 {
-		return nil
-	}
-	select {
-	case <-p.done:
-		return errors.New("vport: port closed")
-	default:
-	}
+// Emit never waits: SysEx beyond what macOS lets through at once is sent by and
+// by (cm_pace.go). A nil error then means that it was taken, not that it is out.
+func (p *cmPort) Emit(b []byte) error { return p.out.emit(b) }
+
+// emitNow hands b to CoreMIDI.
+func (p *cmPort) emitNow(b []byte) error {
 	if st := C.vpEmit(C.uint32_t(p.src), unsafe.Pointer(&b[0]), C.int(len(b))); st != 0 {
 		return fmt.Errorf("vport: MIDIReceived: OSStatus %d", int(st))
 	}
@@ -302,6 +300,7 @@ func (p *cmPort) dispose() {
 	p.once.Do(func() {
 		registry.Delete(p.token)
 		close(p.done)
+		p.out.close() // nothing is sent from here on
 		C.vpDispose(C.uint32_t(p.src))
 		C.vpDispose(C.uint32_t(p.dst))
 	})
