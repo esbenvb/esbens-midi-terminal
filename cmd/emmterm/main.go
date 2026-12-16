@@ -20,7 +20,9 @@ import (
 	"time"
 
 	"emmterm/internal/discover"
+	"emmterm/internal/hostmidi"
 	"emmterm/internal/terminal"
+	"emmterm/internal/usbbridge"
 	"emmterm/internal/vport"
 )
 
@@ -39,6 +41,8 @@ func dispatch(args []string) error {
 	switch args[0] {
 	case "run":
 		return run(args[1:])
+	case "usb":
+		return usb(args[1:])
 	case "list":
 		return list(args[1:])
 	case "browse":
@@ -125,6 +129,7 @@ func usage() {
 	fmt.Fprintln(usageOut, `usage: emmterm <command> [flags]
 
   run      bridge network MIDI endpoints to local MIDI devices of the same name
+  usb      give each port of the router's USB connection a local MIDI device of its own name
   browse   print the network MIDI endpoints found on the network, as they appear
   list     print every local MIDI source and destination, as other apps see them
 
@@ -221,6 +226,83 @@ func run(args []string) error {
 	defer stop()
 	log.Info("watching for network MIDI endpoints; Ctrl-C to stop")
 	err = eng.Run(ctx)
+	if err != nil && ctx.Err() != nil {
+		err = nil // asked to stop
+	}
+	return err
+}
+
+// usbOptions are what usb's command line says.
+type usbOptions struct {
+	device string
+	only   stringList
+	grace  time.Duration
+	level  slog.Level
+}
+
+// parseUSB reads and checks usb's command line.
+func parseUSB(args []string) (usbOptions, error) {
+	fs := flagSet("usb")
+	var o usbOptions
+	fs.StringVar(&o.device, "device", usbbridge.DefaultDevice, "name of the USB-MIDI device whose ports are bridged (letter case ignored)")
+	fs.Var(&o.only, "only", "bridge only ports whose name matches a glob (repeatable, comma-separated), case-insensitive, * and ? only")
+	fs.DurationVar(&o.grace, "grace", 15*time.Second, "keep the local port of a USB port that has gone this long before removing it")
+	level := fs.String("log-level", "info", "debug, info, warn or error")
+	if err := parse(fs, args); err != nil {
+		return o, err
+	}
+	if strings.TrimSpace(o.device) == "" {
+		return o, badFlag(fs, "-device must not be empty")
+	}
+	if o.grace <= 0 {
+		return o, badFlag(fs, "-grace must be longer than 0 (it is %v), for example 15s", o.grace)
+	}
+	if err := o.level.UnmarshalText([]byte(*level)); err != nil {
+		return o, badFlag(fs, "bad -log-level %q: use debug, info, warn or error", *level)
+	}
+	return o, nil
+}
+
+// usb bridges the ports the router forwards over its own USB connection: each
+// gets a local virtual port named exactly like it. It is an alternative to run,
+// not an addition: the router announces the same instruments on the network
+// under the same names, and two local devices called "JT MINI" help nobody.
+func usb(args []string) error {
+	o, err := parseUSB(args)
+	if err != nil {
+		return err
+	}
+	log := newLogger(os.Stderr, o.level)
+	slog.SetDefault(log)
+
+	sys, err := hostmidi.New("Esben's MIDI Terminal (USB)")
+	if err != nil {
+		return err
+	}
+	defer sys.Close()
+	vb, err := vport.NewBackend("Esben's MIDI Terminal")
+	if err != nil {
+		return err
+	}
+	defer vb.Close()
+
+	var accept func(string) bool
+	if len(o.only) > 0 {
+		accept = func(name string) bool {
+			for _, p := range o.only {
+				if matchGlob(p, name) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	br := usbbridge.New(usbbridge.Config{Device: o.device, Accept: accept, Grace: o.grace, Log: log}, sys, vb)
+
+	ctx, stop := interruptContext(log)
+	defer stop()
+	log.Info("bridging the USB ports of the router; Ctrl-C to stop", "device", o.device)
+	err = br.Run(ctx)
 	if err != nil && ctx.Err() != nil {
 		err = nil // asked to stop
 	}

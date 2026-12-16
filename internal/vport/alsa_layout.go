@@ -207,7 +207,23 @@ const (
 	alsaIoctlQuerySubs       = alsaIocRW<<30 | unsafe.Sizeof(alsaQuerySubs{})<<16 | 'S'<<8 | 0x4F
 	alsaIoctlQueryNextClient = alsaIocRW<<30 | unsafe.Sizeof(alsaClientInfo{})<<16 | 'S'<<8 | 0x51
 	alsaIoctlQueryNextPort   = alsaIocRW<<30 | unsafe.Sizeof(alsaPortInfo{})<<16 | 'S'<<8 | 0x52
+	alsaIoctlSubscribePort   = alsaIocW<<30 | unsafe.Sizeof(alsaPortSubscribe{})<<16 | 'S'<<8 | 0x30
+	alsaIoctlUnsubscribePort = alsaIocW<<30 | unsafe.Sizeof(alsaPortSubscribe{})<<16 | 'S'<<8 | 0x31
 )
+
+// alsaPortSubscribe is struct snd_seq_port_subscribe (80 bytes).
+type alsaPortSubscribe struct {
+	Sender   alsaAddr // 0
+	Dest     alsaAddr // 2
+	Voices   uint32   // 4
+	Flags    uint32   // 8
+	Queue    uint8    // 12
+	_        [3]byte  // 13
+	Reserved [64]byte // 16
+}
+
+// alsaClientKernel is the Type of a kernel client (a sound card's MIDI ports).
+const alsaClientKernel = 2
 
 // alsaSetName stores s in a kernel name field. The caller has checked the length.
 func alsaSetName(dst *[64]byte, s string) {
@@ -229,11 +245,17 @@ func alsaName(src [64]byte) string {
 // once (not queued). The kernel fills in the source client itself. A SysEx
 // payload follows the 28-byte header directly, unpadded.
 func alsaAppendEvent(dst []byte, srcPort uint8, ev seqevent.Event) []byte {
+	return alsaAppendEventTo(dst, srcPort, alsaAddr{Client: alsaAddrSubscribers, Port: alsaAddrUnknown}, ev)
+}
+
+// alsaAppendEventTo is alsaAppendEvent addressed to one port, dest, instead of
+// the subscribers.
+func alsaAppendEventTo(dst []byte, srcPort uint8, dest alsaAddr, ev seqevent.Event) []byte {
 	h := alsaEvent{
 		Type:   uint8(ev.Type),
 		Queue:  alsaQueueDirect,
 		Source: alsaAddr{Port: srcPort},
-		Dest:   alsaAddr{Client: alsaAddrSubscribers, Port: alsaAddrUnknown},
+		Dest:   dest,
 	}
 	if ev.Type == seqevent.SysEx {
 		h.Flags = alsaEvLengthVariable

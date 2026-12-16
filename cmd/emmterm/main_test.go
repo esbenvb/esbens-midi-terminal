@@ -28,6 +28,11 @@ func refusedRun(args ...string) func() error {
 	return func() error { _, err := parseRun(args); return err }
 }
 
+// refusedUSB parses usb's command line only, like refusedRun.
+func refusedUSB(args ...string) func() error {
+	return func() error { _, err := parseUSB(args); return err }
+}
+
 // Nothing takes positional arguments, and flag stops at the first one: what
 // follows used to be dropped without a word ("run --only JT MINI" filtered on JT
 // and ignored MINI; "run extra" bridged everything on the network).
@@ -44,6 +49,8 @@ func TestStrayArgumentsAreAUsageError(t *testing.T) {
 		{"list x", func() error { return list([]string{"x"}) }, `unexpected argument "x"`},
 		{"list --json", func() error { return list([]string{"--json"}) }, "flag provided but not defined"},
 		{"run --nonsense", refusedRun("--nonsense"), "flag provided but not defined"},
+		{"usb --only JT MINI", refusedUSB("--only", "JT", "MINI"), `unexpected argument "MINI"`},
+		{"usb --nonsense", refusedUSB("--nonsense"), "flag provided but not defined"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := capture(t)
@@ -150,6 +157,7 @@ func TestHelpFlagPrintsUsageAndSucceeds(t *testing.T) {
 		call func() error
 	}{
 		{"run", refusedRun("-h")},
+		{"usb", refusedUSB("-h")},
 		{"browse", func() error { return browse([]string{"-h"}) }},
 		{"list", func() error { return list([]string{"-h"}) }},
 	} {
@@ -180,6 +188,25 @@ func TestUnusableFlagValuesAreRefused(t *testing.T) {
 	out := capture(t)
 	if err := browse([]string{"-t", "-1s"}); exitStatus(err) != 2 || !strings.Contains(out.String(), "-t") {
 		t.Errorf("browse -t -1s: %v, output %q", err, out.String())
+	}
+}
+
+func TestUnusableUSBFlagValuesAreRefused(t *testing.T) {
+	for _, args := range [][]string{
+		{"-grace", "0"},
+		{"-device", " "},
+		{"-only", ""},
+		{"-log-level", "loud"},
+	} {
+		out := capture(t)
+		_, err := parseUSB(args)
+		if exitStatus(err) != 2 || out.Len() == 0 {
+			t.Errorf("usb %v: %v, output %q; want a usage error that says what is wrong", args, err, out.String())
+		}
+	}
+	o, err := parseUSB(nil)
+	if err != nil || o.device != "EMM MIDI server" || o.grace.Seconds() != 15 {
+		t.Errorf("defaults: %+v, %v", o, err)
 	}
 }
 

@@ -107,6 +107,17 @@ func alsaLayoutFacts() []alsaLayoutFact {
 	add("offsetof(struct snd_seq_query_subs, flags)", 20, uint64(unsafe.Offsetof(qs.Flags)))
 	add("offsetof(struct snd_seq_query_subs, reserved)", 24, uint64(unsafe.Offsetof(qs.Reserved)))
 
+	var ps alsaPortSubscribe
+	add("sizeof(struct snd_seq_port_subscribe)", 80, uint64(unsafe.Sizeof(ps)))
+	add("offsetof(struct snd_seq_port_subscribe, dest)", 2, uint64(unsafe.Offsetof(ps.Dest)))
+	add("offsetof(struct snd_seq_port_subscribe, voices)", 4, uint64(unsafe.Offsetof(ps.Voices)))
+	add("offsetof(struct snd_seq_port_subscribe, flags)", 8, uint64(unsafe.Offsetof(ps.Flags)))
+	add("offsetof(struct snd_seq_port_subscribe, queue)", 12, uint64(unsafe.Offsetof(ps.Queue)))
+	add("offsetof(struct snd_seq_port_subscribe, reserved)", 16, uint64(unsafe.Offsetof(ps.Reserved)))
+	add("SNDRV_SEQ_IOCTL_SUBSCRIBE_PORT", 0x40505330, uint64(alsaIoctlSubscribePort))
+	add("SNDRV_SEQ_IOCTL_UNSUBSCRIBE_PORT", 0x40505331, uint64(alsaIoctlUnsubscribePort))
+	add("KERNEL_CLIENT", 2, alsaClientKernel)
+
 	add("SNDRV_SEQ_IOCTL_PVERSION", 0x80045300, alsaIoctlPVersion)
 	add("SNDRV_SEQ_IOCTL_CLIENT_ID", 0x80045301, alsaIoctlClientID)
 	add("SNDRV_SEQ_IOCTL_GET_CLIENT_INFO", 0xC0BC5310, uint64(alsaIoctlGetClientInfo))
@@ -170,6 +181,8 @@ func TestAlsaIoctlNumbersFollowTheStructSizes(t *testing.T) {
 		{"QUERY_SUBS", alsaIoctlQuerySubs, ioc(3, 0x4F, unsafe.Sizeof(alsaQuerySubs{}))},
 		{"QUERY_NEXT_CLIENT", alsaIoctlQueryNextClient, ioc(3, 0x51, unsafe.Sizeof(alsaClientInfo{}))},
 		{"QUERY_NEXT_PORT", alsaIoctlQueryNextPort, ioc(3, 0x52, unsafe.Sizeof(alsaPortInfo{}))},
+		{"SUBSCRIBE_PORT", alsaIoctlSubscribePort, ioc(1, 0x30, unsafe.Sizeof(alsaPortSubscribe{}))},
+		{"UNSUBSCRIBE_PORT", alsaIoctlUnsubscribePort, ioc(1, 0x31, unsafe.Sizeof(alsaPortSubscribe{}))},
 		{"PVERSION", alsaIoctlPVersion, ioc(2, 0x00, 4)},
 		{"CLIENT_ID", alsaIoctlClientID, ioc(2, 0x01, 4)},
 	}

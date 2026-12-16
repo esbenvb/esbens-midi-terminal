@@ -13,6 +13,7 @@ bin/emmterm run                          # bridge every network endpoint found
 bin/emmterm run --only 'Hydrasynth*'     # only some (name or host glob; * and ? only)
 bin/emmterm browse                       # what is on the network, names quoted
 bin/emmterm list                         # what other apps on this computer see
+bin/emmterm usb                          # the router's USB ports, each as a device of its own name
 ```
 
 `run` flags: `--only`, `--local-name` (the session name the Pi shows for us),
@@ -113,6 +114,42 @@ Other behaviour worth knowing:
   spelling (also after `emmterm` is restarted). Rename the alias to something else, wait a
   few seconds, then to the spelling you want. Linux and Windows treat it as an ordinary rename.
 
+## The router's USB ports (`usb`)
+
+Esben's MIDI Server (`../esbens-midi-server`) also forwards its instruments over its own
+micro-USB port: the computer sees one USB-MIDI device, "EMM MIDI server", with one port per
+instrument, named after it. Apps show those as ports *of* "EMM MIDI server", so software
+that looks for a device called "JT MINI" does not find it. `emmterm usb` gives each of those
+ports a local virtual source + destination named exactly like the port ("JT MINI") (on macOS
+with a stable unique ID), wired to it both ways (SysEx included).
+
+Flags: `--device` (default `EMM MIDI server`, letter case ignored), `--only` (globs on the
+port names, as for `run`), `--grace` (default 15 s), `--log-level`.
+
+- **Use `usb` or `run`, not both.** The router also announces every instrument on the network
+  under the same name, so both would make a "JT MINI".
+- The original "EMM MIDI server" ports stay visible (another driver's ports cannot be
+  hidden). Software that opens *every* port sees the instrument twice; software that picks a
+  device by name finds ours.
+- Software that recognises a device by its USB vendor/product ID rather than by name or a
+  SysEx identity reply will still not recognise it.
+- The router fixes its port names when the USB link comes up. A port that goes (cable pulled,
+  **Reconnect** on the router's Computer tab) loses its link at once and its local port after
+  `--grace`; if it comes back in time, under new endpoints or not, the local port is kept.
+  Notes still held through a port that goes are switched off locally.
+- Changes in the MIDI setup are found by looking once a second, so a new port takes up to a
+  second to appear.
+- Two ports with the same name: only the first is bridged (logged). Give the instruments
+  distinct names on the router.
+
+Per platform (the local ports themselves are made as for `run`, see Platforms):
+
+| | where the port names come from | notes |
+|---|---|---|
+| macOS | CoreMIDI names each port after its USB jack | |
+| Linux | the card's ALSA sequencer ports, `EMM MIDI server JT MINI`; the prefix is dropped | needs a kernel that names USB-MIDI ports after their jacks; one that names them `MIDI 1`, `MIDI 2` is refused with a message. Receives by subscribing, sends directly to the card's port and waits (up to 10 s per event) while its output buffer is full, so a dump to a slow DIN instrument is not cut |
+| Windows | WinMM numbers them (`EMM MIDI server`, `MIDIIN2 (EMM MIDI server)`, `2- EMM MIDI server` for the second interface); `emmterm` reads the jack names from the device's own USB descriptors through its hub (standard GET_DESCRIPTOR requests, no driver, no administrator) and maps cable *n* to them | Windows' USB-MIDI driver gives a port to one program at a time: while `usb` runs, only our ports can be opened. Ports named `EMM MIDI server <jack>` (a driver that does that) are taken as they are |
+
 ## How names stay exact
 
 | Risk | What happens |
@@ -205,6 +242,17 @@ address, the first address of an interface changing makes the discoverer rejoin 
 
 ## What has not
 
+- **`emmterm usb` against the real router**, on every platform. Built and host-tested:
+  `internal/usbbridge` against fakes (names, both directions, SysEx, grace, endpoints changing
+  under one name, held notes, retries, dead ports); the port-name forms of Linux and WinMM;
+  the descriptor parser against the router's own descriptor code (`src/hw/usbfwd_logic.c`,
+  built with `cc`); the ALSA subscribe ioctl's layout and number; the USB hub request
+  layouts. On macOS it ran with the router unplugged: it found the remembered, offline
+  "EMM MIDI server" device, bridged nothing and waited, as it should. Not yet seen anywhere:
+  the ports appearing with the router plugged in, MIDI through them, a Reconnect, a
+  management program recognising the device. The Linux and Windows halves have never run
+  (Linux: the subscription, direct sending and the ENOMEM wait; Windows: the hub requests,
+  WinMM input buffers and callbacks, which `2- ` name the second interface really gets).
 - **Anything on Windows at run time.** That the DLL exports what the code calls, that the
   driver accepts the largest SysEx limit and long names, what Chrome shows, the firewall
   behaviour: all unverified. The Windows-only code is compiled and vetted for `windows/amd64`
@@ -290,6 +338,8 @@ internal/terminal      the engine: per-endpoint bridge, redial, retry, grace per
 internal/discover      Discoverer interface; macOS: system DNS-SD (cgo); elsewhere: adapter for internal/mdns
 internal/mdns          pure-Go mDNS/DNS-SD browser (Linux, Windows; macOS without cgo)
 internal/vport         Backend/Port interfaces; CoreMIDI, ALSA sequencer, teVirtualMIDI; a stub for the rest
+internal/hostmidi      a hardware MIDI device's ports (CoreMIDI, ALSA via vport, WinMM + USB descriptors), for `usb`
+internal/usbbridge     `usb`: one local port per port of the router's USB device; no platform code
 internal/seqevent      MIDI bytes <-> ALSA sequencer events (checked against libasound)
 internal/namematrix    names every hop must carry verbatim
 internal/rtpmidi, midi COPIED from the mainframe (see below); do not edit
