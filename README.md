@@ -14,6 +14,7 @@ bin/emmterm run --only 'Hydrasynth*'     # only some (name or host glob; * and ?
 bin/emmterm browse                       # what is on the network, names quoted
 bin/emmterm list                         # what other apps on this computer see
 bin/emmterm usb                          # the router's USB ports, each as a device of its own name
+bin/emmterm driver install               # macOS, once: big SysEx dumps at full speed
 ```
 
 `run` flags: `--only`, `--local-name` (the session name the Pi shows for us),
@@ -33,7 +34,7 @@ at info level. `emmterm -h` and `emmterm <command> -h` print the usage and exit 
 | Virtual MIDI ports | CoreMIDI | ALSA sequencer, `/dev/snd/seq` | teVirtualMIDI driver |
 | Discovery | the system's DNS-SD | pure-Go mDNS (`internal/mdns`) | pure-Go mDNS |
 | Build | `make build`, on a Mac (cgo) | `make cross`, no cgo | `make cross`, no cgo |
-| Needs | nothing | read/write access to `/dev/snd/seq` | **loopMIDI or rtpMIDI installed** |
+| Needs | nothing (a driver of its own for fast big dumps, see below) | read/write access to `/dev/snd/seq` | **loopMIDI or rtpMIDI installed** |
 | Tested | against the simulator and a real Pi | in a VM (Ubuntu 24.04, kernel 6.8, arm64) against the simulator | **not run**: compiled, vetted and tested against a fake of the driver |
 
 `make cross` writes `dist/emmterm-linux-amd64`, `-linux-arm64` and
@@ -57,6 +58,33 @@ diagnostics for DebugView). Updating or disabling loopMIDI/rtpMIDI while `emmter
 makes its ports die; `emmterm` recreates them, but it keeps the DLL loaded, so quit it
 before updating those programs. [docs/WINDOWS-TESTING.md](docs/WINDOWS-TESTING.md) is the
 plan for the first real test on a Windows machine.
+
+## macOS: the driver
+
+macOS (27.2) lets a *virtual* MIDI source send about 100 KB per ten seconds. Beyond that it silently
+throws away everything the port sends, for as long as more keeps coming. Ports that belong to a
+driver do not have this limit, so `emmterm` brings a small CoreMIDI driver of its own:
+
+```sh
+bin/emmterm driver install       # or: uninstall, status
+```
+
+- It goes into `~/Library/Audio/MIDI Drivers` (no administrator password). `install` and `uninstall`
+  restart the Mac's MIDI server: **quit the programs that use MIDI first**, and start them, and
+  `emmterm`, again afterwards.
+- `run` and `usb` use it by themselves and say so in the log. Names and unique IDs are the same as
+  without it. Each port is a device of its own, online while `emmterm` runs (also after `kill -9` it
+  goes offline); up to 64 at a time. Audio MIDI Setup may show the offline ones greyed out, until the MIDI server next starts, and an
+  empty device "emmterm", whose ports are hidden.
+- Without it, or if a second `emmterm` wants a name that is in use, the port is a virtual one: the
+  first 16 KB of a dump go out at once and the rest at 7.9 KB/s (`internal/vport/cm_pace.go`), so a
+  5 MB Circuit Tracks pack takes about eleven minutes. Notes and clock do not wait for it.
+- macOS asks a driver's devices whether they know MIDI-CI, as it asks USB devices; that SysEx
+  (`F0 7E 7F 0D 70 ...`) is passed on to the instrument.
+- The driver is code inside the Mac's MIDI server (`internal/cmdriver/plugin/driver.c`); it only passes
+  bytes on. It is built by `make build` (a plain `go build` leaves it out) and signed ad hoc, which the
+  Mac it was built on accepts. **An `emmterm` downloaded to another Mac is not tested.**
+- `EMMTERM_DRIVER_TEST=1 go test ./internal/vport ./internal/hostmidi` tests against the installed driver.
 
 ## How it works
 
@@ -216,6 +244,14 @@ address, the first address of an interface changing makes the discoverer rejoin 
 
 ## What has been verified
 
+- **The macOS driver** (macOS 27.2, arm64): 5 MB of SysEx with notes in between, sent at once, arrived
+  complete at a second CoreMIDI client; 1 MB the other way. `emmterm run` against the router's own RTP
+  code (`rtpsim`, an echo): 40 of 40 blocks of 9383 bytes at 17 KB/s, where a virtual port lost all
+  after the 11th. `kill -9`, install and uninstall leave nothing behind. A whole Circuit
+  Tracks pack (83 files, 5 MB) came from the router over the network in six minutes, every checksum
+  right, recorded at the port. An attempt before that failed; it was not recorded, so why is not known.
+- **macOS, `usb`: a device that is plugged in, or comes back, while it runs** is noticed (tested with a
+  device of the driver, not yet with the router). Before, `usb` only saw what was there at its start.
 - **macOS, against the mainframe simulator**, observed by an independent CoreMIDI client:
   all four simulated instruments appeared with names identical to the network names; a
   keyboard arpeggio and drum pattern arrived on the virtual sources; a note sent into
@@ -284,13 +320,10 @@ address, the first address of an interface changing makes the discoverer rejoin 
   lost packet can corrupt a large SysEx dump. Use wired Ethernet for patch transfers.
   (Upstream fix, for the mainframe repo: in `rtpmidi.Dial` set `c.l.releaseOnLoss =
   cfg.ReleaseNotesOnLoss`, and deliver the notes released at shutdown through `OnMIDI`.)
-- **macOS limits how much a virtual port may send to applications: about 100 KB per ten seconds**
-  (measured on 27.2). Beyond that it silently throws away everything the port sends, for as long as
-  more keeps coming, so a Circuit Tracks pack download used to stop after 95 KB. `emmterm` therefore
-  sends the first 16 KB of a dump at once and the rest at 7.9 KB/s (`internal/vport/cm_pace.go`):
-  a 5 MB pack takes about eleven minutes. Notes and clock do not wait for it. Applications that can
-  use the router's own USB port directly do not have this limit. Sending *to* an instrument is not
-  affected.
+- **Without the macOS driver, big SysEx dumps to applications are slow on macOS** (7.9 KB/s): see
+  "macOS: the driver".
+- **A restart of the Mac's MIDI server** (`emmterm driver install`, `killall MIDIServer`) takes the
+  ports of a running `emmterm` away, with and without the driver, and it does not notice: restart it.
 - The virtual ports exist only while `emmterm run` is running.
 - A GUI.
 

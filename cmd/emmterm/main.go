@@ -47,6 +47,8 @@ func dispatch(args []string) error {
 		return list(args[1:])
 	case "browse":
 		return browse(args[1:])
+	case "driver":
+		return driver(args[1:])
 	case "-h", "--help", "help":
 		usage()
 		return flag.ErrHelp
@@ -132,6 +134,7 @@ func usage() {
   usb      give each port of the router's USB connection a local MIDI device of its own name
   browse   print the network MIDI endpoints found on the network, as they appear
   list     print every local MIDI source and destination, as other apps see them
+  driver   install, uninstall or status: the macOS driver that lets big SysEx dumps through at full speed
 
 Run "emmterm <command> -h" for a command's flags.`)
 }
@@ -285,6 +288,9 @@ func usb(args []string) error {
 		return err
 	}
 	defer vb.Close()
+	if s, ok := vb.(interface{ SetLogger(*slog.Logger) }); ok {
+		s.SetLogger(log)
+	}
 
 	var accept func(string) bool
 	if len(o.only) > 0 {
@@ -355,6 +361,38 @@ func list(args []string) error {
 		fmt.Printf("%-11s id=%-11d name=%q display=%q\n", e.Kind, e.UniqueID, e.Name, e.DisplayName)
 	}
 	return nil
+}
+
+// driver manages the CoreMIDI driver (internal/cmdriver).
+func driver(args []string) error {
+	fs := flagSet("driver")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), `usage: emmterm driver install | uninstall | status
+
+  install     install the macOS driver for this user
+  uninstall   remove it
+  status      say whether it is installed and works
+
+install and uninstall restart the Mac's MIDI server: every program that uses MIDI
+loses its connection and has to be restarted.`)
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return usageError{err}
+	}
+	if fs.NArg() == 1 {
+		switch fs.Arg(0) {
+		case "install":
+			return driverInstall()
+		case "uninstall":
+			return driverUninstall()
+		case "status":
+			return driverStatus()
+		}
+	}
+	return badFlag(fs, "needs one of install, uninstall or status")
 }
 
 // browse prints what discovery reports, with names quoted so that any

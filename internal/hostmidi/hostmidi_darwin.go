@@ -5,9 +5,8 @@ package hostmidi
 // macOS: CoreMIDI devices, entities and endpoints.
 //
 // Changes are found by polling (List once a second, compared with the last
-// result), not with the client's notify proc: CoreMIDI delivers notifications on
-// the run loop that was current when the client was created, and no Go thread
-// runs a CFRunLoop. Reading is not affected: an input port's read proc runs on
+// time). CoreMIDI's own list is kept current by the run loop in ../cmrun.
+// Reading is not affected: an input port's read proc runs on
 // CoreMIDI's own thread. As in internal/vport, that proc only copies the bytes
 // and queues them, and reaches Go through an integer token, never a Go pointer.
 
@@ -113,6 +112,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"emmterm/internal/cmrun"
 )
 
 // pollEvery is how often the setup is listed to find changes.
@@ -135,6 +136,9 @@ type cmSystem struct {
 // New creates the CoreMIDI client that reads and writes the device's jacks.
 // clientName is what CoreMIDI shows as the application connected to them.
 func New(clientName string) (System, error) {
+	if err := cmrun.Start(); err != nil { // without it, List would never change
+		return nil, fmt.Errorf("hostmidi: %w", err)
+	}
 	cname := C.CString(clientName)
 	defer C.free(unsafe.Pointer(cname))
 	var c, in, out C.uint32_t
@@ -147,7 +151,7 @@ func New(clientName string) (System, error) {
 		stop:    make(chan struct{}),
 	}
 	s.wg.Add(1)
-	go s.poll()
+	go s.poll(snapshot()) // (taken here: nothing that changes from now on is missed)
 	return s, nil
 }
 
@@ -183,11 +187,10 @@ func snapshot() string {
 	return b.String()
 }
 
-func (s *cmSystem) poll() {
+func (s *cmSystem) poll(last string) {
 	defer s.wg.Done()
 	t := time.NewTicker(pollEvery)
 	defer t.Stop()
-	last := snapshot()
 	for {
 		select {
 		case <-s.stop:

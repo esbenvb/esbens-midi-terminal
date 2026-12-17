@@ -1,0 +1,2 @@
+"make build" on a Mac puts emmterm.plugin here, the driver that goes into the
+emmterm binary. This file keeps the directory, which go:embed needs.

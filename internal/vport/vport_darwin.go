@@ -2,7 +2,9 @@
 
 package vport
 
-// macOS backend: virtual CoreMIDI endpoints.
+// macOS backend: virtual CoreMIDI endpoints, or, where emmterm's own driver is
+// installed, endpoints of that (driver_darwin.go). What follows is about the
+// virtual ones.
 //
 // MIDISourceCreate / MIDIDestinationCreate make endpoints that belong to no
 // device, so their name and display name are exactly the string we pass in. The
@@ -120,11 +122,16 @@ static void vpInfo(uint32_t ep, char *name, int nameLen, char *disp, int dispLen
 import "C"
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"emmterm/internal/cmrun"
 )
 
 // registry maps callback tokens to ports.
@@ -135,9 +142,13 @@ var (
 
 type cmBackend struct {
 	client uint32
+	drv    *drvConn // nil: no driver, see drvErr
+	drvErr error
 
 	mu    sync.Mutex
 	ports map[string]*cmPort
+	log   *slog.Logger
+	told  bool // the log says which kind of port is in use
 }
 
 // NewBackend creates the CoreMIDI client that will own every port. clientName is
@@ -146,13 +157,41 @@ func NewBackend(clientName string) (Backend, error) {
 	if err := CheckName(clientName); err != nil {
 		return nil, err
 	}
+	if err := cmrun.Start(); err != nil {
+		return nil, fmt.Errorf("vport: %w", err)
+	}
 	cname := C.CString(clientName)
 	defer C.free(unsafe.Pointer(cname))
 	var c C.uint32_t
 	if st := C.vpClientCreate(cname, &c); st != 0 {
 		return nil, fmt.Errorf("vport: MIDIClientCreate: OSStatus %d", int(st))
 	}
-	return &cmBackend{client: uint32(c), ports: map[string]*cmPort{}}, nil
+	b := &cmBackend{client: uint32(c), ports: map[string]*cmPort{}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	b.drv, b.drvErr = drvDial(b.client)
+	return b, nil
+}
+
+// SetLogger sets where the backend says which kind of port it makes.
+func (b *cmBackend) SetLogger(l *slog.Logger) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.log = l
+}
+
+// tell says once what kind of ports this run has. Called with mu held.
+func (b *cmBackend) tell() {
+	if b.told {
+		return
+	}
+	b.told = true
+	switch {
+	case b.drv != nil:
+		b.log.Info("using the emmterm driver: big SysEx dumps go to applications at full speed")
+	case errors.Is(b.drvErr, errNoDriver):
+		b.log.Info("the emmterm driver is not installed: big SysEx dumps go to applications at 7.9 KB/s (\"emmterm driver install\" lifts that)")
+	default:
+		b.log.Warn("the emmterm driver cannot be used: big SysEx dumps go to applications at 7.9 KB/s (\"emmterm driver install\" may help)", "err", b.drvErr)
+	}
 }
 
 func (b *cmBackend) Create(name string) (Port, error) {
@@ -173,6 +212,16 @@ func (b *cmBackend) Create(name string) (Port, error) {
 	p.token = nextToken.Add(1)
 	registry.Store(p.token, p)
 
+	b.tell()
+	if b.drv != nil {
+		err := b.drv.open(p)
+		if err == nil {
+			go p.deliverLoop()
+			b.ports[name] = p
+			return p, nil
+		}
+		b.log.Warn("no port of the emmterm driver: using a virtual port, with big SysEx dumps slowed down", "name", name, "err", err)
+	}
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
 	var src, dst C.uint32_t
@@ -215,6 +264,9 @@ func (b *cmBackend) Close() error {
 	for _, p := range ports {
 		p.dispose()
 	}
+	if b.drv != nil {
+		b.drv.close()
+	}
 	if st := C.vpClientDispose(C.uint32_t(b.client)); st != 0 {
 		return fmt.Errorf("vport: MIDIClientDispose: OSStatus %d", int(st))
 	}
@@ -234,7 +286,10 @@ type cmPort struct {
 	done    chan struct{}
 	dropped atomic.Uint64
 	once    sync.Once
-	out     *cmPacer // macOS silences a source that sends too much: see cm_pace.go
+	out     *cmPacer // macOS silences a virtual source that sends too much: see cm_pace.go
+
+	drv        *drvConn // not nil: a port of the driver, which has feed and back instead of src, dst and out
+	feed, back uint32
 }
 
 func (p *cmPort) Name() string { return p.name }
@@ -253,7 +308,18 @@ func (p *cmPort) Stats() Stats {
 
 // Emit never waits: SysEx beyond what macOS lets through at once is sent by and
 // by (cm_pace.go). A nil error then means that it was taken, not that it is out.
-func (p *cmPort) Emit(b []byte) error { return p.out.emit(b) }
+// A port of the driver sends everything at once.
+func (p *cmPort) Emit(b []byte) error {
+	if p.drv == nil {
+		return p.out.emit(b)
+	}
+	select {
+	case <-p.done:
+		return errCMClosed
+	default:
+		return p.drv.send(p.feed, b)
+	}
+}
 
 // emitNow hands b to CoreMIDI.
 func (p *cmPort) emitNow(b []byte) error {
@@ -300,6 +366,10 @@ func (p *cmPort) dispose() {
 	p.once.Do(func() {
 		registry.Delete(p.token)
 		close(p.done)
+		if p.drv != nil {
+			p.drv.release(p) // the driver takes the device offline
+			return
+		}
 		p.out.close() // nothing is sent from here on
 		C.vpDispose(C.uint32_t(p.src))
 		C.vpDispose(C.uint32_t(p.dst))

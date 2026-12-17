@@ -5,3 +5,5 @@
 /emmterm.exe
 *.test
 .DS_Store
+# The macOS driver, built by make.
+/internal/cmdriver/built/emmterm.plugin/

@@ -16,7 +16,7 @@ import (
 // TestParseMIDIConfigAgainstRouter builds the router's own descriptor code
 // (src/hw/usbfwd_logic.c of ../esbens-midi-server, or $EMM_DIR) with cc and
 // checks that the cable names come out of what it generates: two devices (one
-// with "all ports" on), a DIN pair, both interfaces. Skipped without cc or the
+// with "all ports" on), a DIN pair and a jack that only goes out. Skipped without cc or the
 // checkout, unless EMMTERM_REQUIRE_INTEROP=1.
 func TestParseMIDIConfigAgainstRouter(t *testing.T) {
 	skip := t.Skip
@@ -61,9 +61,8 @@ func TestParseMIDIConfigAgainstRouter(t *testing.T) {
 		}
 	}
 	got := ParseMIDIConfig(desc, func(i uint8) string { return strs[i] })
-	one := []string{"H4MIDI-WC 1", "JT MINI", "DIN 1"} // slot order: H4 is in slot 0
-	two := []string{"H4MIDI-WC 2", "H4MIDI-WC 3"}
-	want := []MIDIFunction{{Out: one, In: one}, {Out: two, In: two}}
+	in := []string{"H4MIDI-WC | Port 1", "JT MINI", "DIN 1", "H4MIDI-WC | Port 2", "H4MIDI-WC | Port 3"}
+	want := []MIDIFunction{{Out: append(append([]string{}, in...), "TRS OUT"), In: in}} // (no IN jack: the computer can only send to it)
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v\nwant %+v", got, want)
 	}

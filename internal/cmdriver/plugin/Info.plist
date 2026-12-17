@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>emmterm</string>
+<key>CFBundleIdentifier</key><string>dk.vonbuchwald.emmterm.driver</string>
+<key>CFBundleName</key><string>emmterm</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFPlugInDynamicRegistration</key><string>NO</string>
+<key>CFPlugInFactories</key><dict><key>0B7C5E0E-6F0B-4C57-9B0E-3B6C1F2D9A41</key><string>EMMTermDriverFactory</string></dict>
+<key>CFPlugInTypes</key><dict><key>ECDE9574-0FE4-11D4-BB1A-0050E4CEA526</key><array><string>0B7C5E0E-6F0B-4C57-9B0E-3B6C1F2D9A41</string></array></dict>
+</dict></plist>
