@@ -31,6 +31,16 @@ const (
 	vec6a  = "FF FF 49 4E 00 00 00 02 11 22 33 44 A1 B2 C3 D4 43 69 72 63 75 69 74 20 54 72 61 63 6B 73 00 45 4D 59 01 01 00 02 00"
 	vec6b  = "FF FF 49 4E 00 00 00 02 11 22 33 44 A1 B2 C3 D4 43 69 72 63 75 69 74 20 54 72 61 63 6B 73 00 45 4D 58 01 01 00 02"
 	vec6c  = "FF FF 49 4E 00 00 00 02 11 22 33 44 A1 B2 C3 D4 43 69 72 63 75 69 74 20 54 72 61 63 6B 73 00 45 4D 58 00 01 00 02 00"
+
+	vec7IN = "FF FF 49 4E 00 00 00 02 11 22 33 44 A1 B2 C3 D4 43 69 72 63 75 69 74 20 54 72 61 63 6B 73 00 45 4D 58 01 03 00 02 00"
+	vec8OK = "FF FF 4F 4B 00 00 00 02 11 22 33 44 5E 6F 70 81 43 69 72 63 75 69 74 20 54 72 61 63 6B 73 00 45 4D 58 01 03 00 00 0B"
+	vec9a  = "FF FF 58 52 A1 B2 C3 D4 00 41 00 42 00 07 00 00"
+	vec9b  = "FF FF 58 52 A1 B2 C3 D4 00 41 00 4C 00 02 00 00"
+	vec9c  = "FF FF 58 52 A1 B2 C3 D4 01 08 01 09 00 00 01 00"
+	vec9d  = "FF FF 58 52 A1 B2 C3 D4 00 4F 00 50 00 00 00 00"
+	vec10a = "FF FF 58 54 5E 6F 70 81 01 10 01 06 00 00 00 00"
+	vec10b = "FF FF 58 54 5E 6F 70 81 00 4F 00 45 00 00 00 00"
+	vec11  = "80 61 00 42 00 00 27 10 5E 6F 70 81 03 90 3C 64"
 )
 
 func TestWireTrailerVectors(t *testing.T) {
@@ -182,5 +192,52 @@ func TestRealtimeOnly(t *testing.T) {
 		if got := realtimeOnly(c.pkt); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// Sections 7 to 11: both directions.
+func TestWirePhase2Vectors(t *testing.T) {
+	both := Trailer{Flags: FlagSend | FlagRecv, Hist: HistPackets}
+	if in, ok := WithTrailer(unhex(t, vec3IN), both); !ok || !bytes.Equal(in, unhex(t, vec7IN)) {
+		t.Errorf("7:\n got % X\nwant %s", in, vec7IN)
+	}
+	if tr, ok := ParseTrailer(unhex(t, vec7IN)); !ok || tr != both {
+		t.Errorf("parse 7: %+v %v", tr, ok)
+	}
+	if tr, ok := ParseTrailer(unhex(t, vec8OK)); !ok || tr != (Trailer{Flags: FlagSend | FlagRecv, Hist: 11}) {
+		t.Errorf("parse 8: %+v %v", tr, ok)
+	}
+	if got := StripTrailer(unhex(t, vec8OK)); !bytes.Equal(got, unhex(t, vec3OK)) {
+		t.Errorf("8 without its trailer: % X", got)
+	}
+	for name, c := range map[string]struct {
+		vec string
+		x   XR
+	}{
+		"9a": {vec9a, XR{SSRC: testSSRC, Ack: 0x41, First: 0x42, Count: 7}},
+		"9b": {vec9b, XR{SSRC: testSSRC, Ack: 0x41, First: 0x4C, Count: 2}},
+		"9c": {vec9c, XR{SSRC: testSSRC, Ack: 0x108, First: 0x109, Flags: XRToEnd}},
+		"9d": {vec9d, XR{SSRC: testSSRC, Ack: 0x4F, First: 0x50}},
+	} {
+		if got := c.x.Marshal(); !bytes.Equal(got, unhex(t, c.vec)) {
+			t.Errorf("%s:\n got % X\nwant %s", name, got, c.vec)
+		}
+		if x, ok := ParseXR(unhex(t, c.vec)); !ok || x != c.x {
+			t.Errorf("parse %s: %+v %v", name, x, ok)
+		}
+	}
+	for name, c := range map[string]struct {
+		vec string
+		x   XT
+	}{
+		"10a": {vec10a, XT{SSRC: boxSSRC, Last: 0x110, Oldest: 0x106}},
+		"10b": {vec10b, XT{SSRC: boxSSRC, Last: 0x4F, Oldest: 0x45}},
+	} {
+		if x, ok := ParseXT(unhex(t, c.vec)); !ok || x != c.x {
+			t.Errorf("parse %s: %+v %v", name, x, ok)
+		}
+	}
+	if seq, ssrc, ok := RTPPeek(unhex(t, vec11)); !ok || seq != 0x42 || ssrc != boxSSRC {
+		t.Errorf("11: seq %#x ssrc %#x ok %v", seq, ssrc, ok)
 	}
 }

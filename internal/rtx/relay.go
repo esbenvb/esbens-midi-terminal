@@ -15,11 +15,14 @@ import (
 type Config struct {
 	Host string // the endpoint's address
 	Port int    // its control port; the data port is Port+1
-	// Flags is what this side offers the endpoint in its invitations: FlagSend.
-	// 0 offers nothing, and the relay only passes packets through.
+	// Flags is what this side offers the endpoint in its invitations: FlagSend,
+	// FlagRecv or both. 0 offers nothing, and the relay only passes packets through.
 	Flags uint8
 	// Loss loses packets to the endpoint on purpose (nil: none). See ParseLoss.
 	Loss *Loss
+	// LossIn loses packets from the endpoint on purpose, before anything here sees
+	// them (nil: none).
+	LossIn *Loss
 	// BindAddr is the local address of the sockets that face the endpoint. ""
 	// means every interface of the endpoint's address family.
 	BindAddr string
@@ -36,8 +39,8 @@ const byWait = 100 * time.Millisecond
 
 // Relay sits between an unchanged rtpmidi.Client and one endpoint. The Client
 // dials 127.0.0.1:CtrlPort(); the relay passes everything on, both ways, and
-// adds resend to what the Client sends when the endpoint agrees (its OK carries
-// a trailer with FlagRecv):
+// adds resend to what the Client sends when the endpoint agrees (its OK carries a
+// trailer with FlagRecv), and to what the endpoint sends (FlagSend):
 //
 //   - the Client's IN, on both ports, gets the trailer (Config.Flags);
 //   - the trailer in the endpoint's OK is read and taken off, so the Client sees
@@ -45,11 +48,22 @@ const byWait = 100 * time.Millisecond
 //   - the Client's RTP packets go into the history, then to the endpoint;
 //   - XR from the endpoint is answered with resends, and XT probes go out when
 //     the endpoint has not confirmed the last packet;
-//   - CK, RS and BY are passed on unchanged both ways, and so is what the
-//     endpoint sends (this phase has no receiving side).
+//   - the endpoint's RTP packets go through the receiver, which passes them on
+//     unchanged and in order, and asks (XR) for those that are missing; XT from
+//     the endpoint is answered with XR;
+//   - CK, RS and BY are passed on unchanged and at once both ways. The Client's RS
+//     names the last packet it was given, so it never runs ahead of the receiver;
+//     it is not an acknowledgement in this extension, on either side.
 //
 // If the OK has no trailer the relay only passes packets through, and never
 // sends XR or XT.
+//
+// One lock (mu) covers both directions, and everything that is written in order is
+// written under it: what the timer passes on after giving up and what the endpoint
+// sends at that moment stay in order. The sender and the receiver have no locks or
+// goroutines of their own, and the writes do not wait for the other end (UDP).
+//
+// A relay serves one session: a Client that dials again gets a new one.
 type Relay struct {
 	cfg              Config
 	log              *slog.Logger
@@ -64,10 +78,16 @@ type Relay struct {
 	sentIN     bool
 	gotOK      bool
 	boxSSRC    uint32
-	on         bool // resend to the endpoint is on
+	cliSSRC    uint32 // of the Client's IN
+	on         bool   // resend to the endpoint is on
+	recvOn     bool   // resend from the endpoint is on
 	boxBye     bool
 	snd        *sender
+	rcv        *receiver
 	loss       *Loss
+	lossIn     *Loss
+	inHave     bool // for lossIn: the highest seq from the endpoint so far
+	inHi       uint16
 	writeFails uint64
 
 	byFwd  chan struct{} // closed when the Client's BY has been passed on
@@ -94,11 +114,16 @@ func Listen(cfg Config) (*Relay, error) {
 		boxCtrl: raddr,
 		boxData: &net.UDPAddr{IP: raddr.IP, Port: raddr.Port + 1, Zone: raddr.Zone},
 		loss:    cfg.Loss,
+		lossIn:  cfg.LossIn,
 		byFwd:   make(chan struct{}),
 		wake:    make(chan struct{}, 1),
 		done:    make(chan struct{}),
 	}
 	r.snd = newSender(r.toBox)
+	r.rcv = newReceiver(r.toClient, func(x XR) {
+		x.SSRC = r.cliSSRC
+		r.toBox(x.Marshal(), outXR)
+	})
 	if r.cc, r.cd, err = listenPair("udp4", net.IPv4(127, 0, 0, 1)); err != nil {
 		return nil, err
 	}
@@ -124,6 +149,9 @@ func Listen(cfg Config) (*Relay, error) {
 	}
 	if cfg.Loss != nil {
 		r.log.Warn("losing packets to the endpoint on purpose", "env", LossEnv, "loss", cfg.Loss.String())
+	}
+	if cfg.LossIn != nil {
+		r.log.Warn("losing packets from the endpoint on purpose", "env", LossInEnv, "loss", cfg.LossIn.String())
 	}
 	r.wg.Add(5)
 	go r.readLoop(r.cc, r.fromClient, false)
@@ -161,14 +189,26 @@ func (r *Relay) Resend() bool {
 	return r.on
 }
 
-// Stats says what the sending side did so far.
+// ResendIn reports whether the endpoint agreed to resend what it sends. It is
+// known once the Client's Dial has returned.
+func (r *Relay) ResendIn() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.recvOn
+}
+
+// Stats says what both sides did so far.
 func (r *Relay) Stats() Stats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	st := r.snd.stats()
+	r.rcv.addTo(&st)
 	st.WriteFailed = r.writeFails
 	if r.loss != nil {
 		st.LossDropped = r.loss.Dropped
+	}
+	if r.lossIn != nil {
+		st.LossInDropped = r.lossIn.Dropped
 	}
 	return st
 }
@@ -239,12 +279,17 @@ func (r *Relay) fromClient(b []byte, from *net.UDPAddr, data bool) {
 		return // not the Client's to send
 	case isCmd(b, 'I', 'N') && len(b) >= 16:
 		r.token, r.sentIN = binary.BigEndian.Uint32(b[8:]), true
+		r.cliSSRC = binary.BigEndian.Uint32(b[12:])
 		if r.cfg.Flags != 0 {
 			if t, ok := WithTrailer(b, Trailer{Flags: r.cfg.Flags, Hist: HistPackets}); ok {
 				b = t
 			}
 		}
 	case isCmd(b, 'B', 'Y'):
+		// The Client is gone: nobody is left to pass a held packet on to, and the
+		// endpoint is not to be asked for anything after the BY.
+		r.recvOn = false
+		r.rcv.drop()
 		r.write(conn, to, b)
 		r.byOnce.Do(func() { close(r.byFwd) })
 		return
@@ -266,38 +311,102 @@ func (r *Relay) fromBox(b []byte, from *net.UDPAddr, data bool) {
 		return
 	}
 	r.mu.Lock()
-	if x, ok := ParseXR(b); ok {
-		if r.on && x.SSRC == r.boxSSRC {
-			r.snd.onXR(time.Now(), x)
+	defer r.mu.Unlock()
+	now := time.Now()
+	switch {
+	case isExt(b, 'R'):
+		if x, ok := ParseXR(b); ok && r.on && x.SSRC == r.boxSSRC {
+			r.snd.onXR(now, x)
 			r.kick()
 		}
-		r.mu.Unlock()
 		return
-	}
-	if IsXRorXT(b) { // XT (this side does not receive with resend yet), or too short
-		r.mu.Unlock()
+	case isExt(b, 'T') || !isApple(b) && data:
+		r.fromBoxData(now, b)
 		return
-	}
-	if isCmd(b, 'O', 'K') && len(b) >= 16 && r.sentIN && binary.BigEndian.Uint32(b[8:]) == r.token {
-		t, ok := ParseTrailer(b)
-		r.boxSSRC = binary.BigEndian.Uint32(b[12:])
-		on := ok && r.cfg.Flags&FlagSend != 0 && t.Flags&FlagRecv != 0
-		if !r.gotOK || on != r.on {
-			r.log.Debug("endpoint answered the invitation", "trailer", ok, "flags", t.Flags, "hist", t.Hist, "resend", on)
-		}
-		r.on, r.gotOK = on, true
+	case isCmd(b, 'O', 'K') && len(b) >= 16 && r.sentIN && binary.BigEndian.Uint32(b[8:]) == r.token:
+		r.onOK(b)
 		b = StripTrailer(b)
-	}
-	if isCmd(b, 'B', 'Y') {
+	case isCmd(b, 'B', 'Y'):
 		r.boxBye = true
+		if r.recvOn && len(b) >= 16 && binary.BigEndian.Uint32(b[12:]) == r.boxSSRC {
+			// The endpoint leaves and will not send anything again. What is held
+			// goes to the Client now, as it would have gone at once without resend:
+			// a Note Off can be among it.
+			r.recvOn = false
+			r.rcv.flush()
+		}
 	}
-	conn, to := r.cc, r.cliCtrl
 	if data {
-		conn, to = r.cd, r.cliData
+		r.toClient(b)
+	} else if r.cliCtrl != nil {
+		r.writeClient(r.cc, r.cliCtrl, b)
 	}
-	r.mu.Unlock()
-	if to != nil {
-		_, _ = conn.WriteToUDP(b, to)
+}
+
+// onOK takes the endpoint's answer to the Client's IN. Both its OKs (control and
+// data port) say the same. Called with mu held.
+func (r *Relay) onOK(b []byte) {
+	t, ok := ParseTrailer(b)
+	ssrc := binary.BigEndian.Uint32(b[12:])
+	on := ok && r.cfg.Flags&FlagSend != 0 && t.Flags&FlagRecv != 0
+	recvOn := ok && r.cfg.Flags&FlagRecv != 0 && t.Flags&FlagSend != 0
+	if !r.gotOK || on != r.on || recvOn != r.recvOn {
+		r.log.Debug("endpoint answered the invitation", "trailer", ok, "flags", t.Flags, "hist", t.Hist, "resend", on, "resend_in", recvOn)
+	}
+	if r.recvOn && (!recvOn || ssrc != r.boxSSRC) {
+		r.rcv.flush() // another endpoint, or the same one started again: other seqs
+	}
+	r.boxSSRC, r.on, r.recvOn, r.gotOK = ssrc, on, recvOn, true
+}
+
+// fromBoxData handles an RTP packet or XT from the endpoint, through the loss of
+// the lab if any. Called with mu held.
+func (r *Relay) fromBoxData(now time.Time, b []byte) {
+	if r.lossIn == nil {
+		r.receive(now, b)
+		return
+	}
+	k := outXT
+	if seq, _, ok := RTPPeek(b); ok {
+		k = outResend
+		if !r.inHave || SeqDiff(seq, r.inHi) > 0 {
+			k, r.inHave, r.inHi = outData, true, seq
+		}
+	}
+	r.lossIn.filter(now, b, k, func(p []byte) { r.receive(now, p) })
+	r.kick() // the tail it may hold back
+}
+
+// receive handles an RTP packet or XT from the endpoint. Called with mu held.
+func (r *Relay) receive(now time.Time, b []byte) {
+	if isExt(b, 'T') { // never passed on, whether it is taken or not
+		if x, ok := ParseXT(b); ok && r.recvOn && x.SSRC == r.boxSSRC {
+			r.rcv.onXT(now, x)
+			r.kick()
+		}
+		return
+	}
+	if _, ssrc, ok := RTPPeek(b); !ok || !r.recvOn || ssrc != r.boxSSRC {
+		r.toClient(b)
+		return
+	}
+	r.rcv.onPacket(now, b)
+	if _, ok := r.rcv.next(); ok {
+		r.kick()
+	}
+}
+
+// toClient passes b on to the Client's data port. Called with mu held.
+func (r *Relay) toClient(b []byte) {
+	if r.cliData != nil {
+		r.writeClient(r.cd, r.cliData, b)
+	}
+}
+
+func (r *Relay) writeClient(conn *net.UDPConn, to *net.UDPAddr, b []byte) {
+	_ = conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := conn.WriteToUDP(b, to); err != nil {
+		r.log.Debug("write to the client failed", "err", err)
 	}
 }
 
@@ -330,7 +439,8 @@ func (r *Relay) kick() {
 	}
 }
 
-// timerLoop runs the paced resends, the probes and the lab's tail loss.
+// timerLoop runs the paced resends and the probes, the requests and the giving up,
+// and the lab's tail loss.
 func (r *Relay) timerLoop() {
 	defer r.wg.Done()
 	t := time.NewTimer(time.Hour)
@@ -338,18 +448,25 @@ func (r *Relay) timerLoop() {
 	for {
 		r.mu.Lock()
 		now := time.Now()
-		if r.on {
-			r.snd.tick(now)
-		}
 		var at time.Time
 		ok := false
-		if r.on {
-			at, ok = r.snd.next()
+		due := func(t time.Time, pending bool) {
+			if pending && (!ok || t.Before(at)) {
+				at, ok = t, true
+			}
 		}
-		if r.loss != nil {
-			r.loss.tick(now)
-			if la, lok := r.loss.next(); lok && (!ok || la.Before(at)) {
-				at, ok = la, true
+		if r.on {
+			r.snd.tick(now)
+			due(r.snd.next())
+		}
+		if r.recvOn {
+			r.rcv.tick(now)
+			due(r.rcv.next())
+		}
+		for _, l := range []*Loss{r.loss, r.lossIn} {
+			if l != nil {
+				l.tick(now)
+				due(l.next())
 			}
 		}
 		r.mu.Unlock()

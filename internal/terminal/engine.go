@@ -92,7 +92,8 @@ type DialOpts struct {
 
 // resender is implemented by a Session that runs through the resend relay.
 type resender interface {
-	ResendOn() bool // the endpoint agreed
+	ResendOn() bool   // the endpoint asks for what it misses, and gets it again
+	ResendInOn() bool // it also sends again what is lost on its way here
 	ResendStats() rtx.Stats
 }
 
@@ -135,9 +136,12 @@ type Status struct {
 	// health indicator, not a message count.
 	RxDropped uint64
 	// ResendOn: the session resends what the network lost on its way to the
-	// endpoint (see internal/rtx). Resend is what that did in this session.
-	ResendOn bool
-	Resend   rtx.Stats
+	// endpoint (see internal/rtx). ResendInOn: the endpoint resends what was lost
+	// on its way here. Resend is what both did in this session: Recovered, GaveUp,
+	// DupIn and WorstRecovery (the slowest) are about what comes from the endpoint.
+	ResendOn   bool
+	ResendInOn bool
+	Resend     rtx.Stats
 }
 
 // Config configures an Engine.
@@ -260,11 +264,15 @@ func New(cfg Config, d discover.Discoverer, vb vport.Backend) *Engine {
 		e.now = time.Now
 	}
 	if cfg.Dial == nil {
-		lossSpec := os.Getenv(rtx.LossEnv)
-		if _, err := rtx.ParseLoss(lossSpec); err != nil {
-			e.log.Error("ignoring a bad "+rtx.LossEnv, "err", err)
-			lossSpec = ""
+		lossFrom := func(env string) string {
+			s := os.Getenv(env)
+			if _, err := rtx.ParseLoss(s); err != nil {
+				e.log.Error("ignoring a bad "+env, "err", err)
+				return ""
+			}
+			return s
 		}
+		lossSpec, lossInSpec := lossFrom(rtx.LossEnv), lossFrom(rtx.LossInEnv)
 		e.cfg.Dial = func(ctx context.Context, host string, port int, opts DialOpts, h rtpmidi.Handler) (Session, error) {
 			fails := &writeFailures{}
 			cfg := rtpmidi.Config{
@@ -282,8 +290,10 @@ func New(cfg Config, d discover.Discoverer, vb vport.Backend) *Engine {
 				}
 				return clientSession{c, fails}, nil
 			}
-			loss, _ := rtx.ParseLoss(lossSpec) // a fresh one for every session
-			r, err := rtx.Listen(rtx.Config{Host: host, Port: port, Flags: rtx.FlagSend, Loss: loss, Log: e.relayLog()})
+			loss, _ := rtx.ParseLoss(lossSpec) // fresh ones for every session
+			lossIn, _ := rtx.ParseLoss(lossInSpec)
+			r, err := rtx.Listen(rtx.Config{Host: host, Port: port, Flags: rtx.FlagSend | rtx.FlagRecv,
+				Loss: loss, LossIn: lossIn, Log: e.relayLog()})
 			if err != nil {
 				return nil, err
 			}
@@ -709,6 +719,7 @@ func (e *Engine) install(en *entry, port vport.Port) {
 		dialFails: dialLog{q: throttle{every: dialReminder}},
 		sendLog:   throttle{every: sendLogEvery},
 		resentLog: throttle{every: sendLogEvery}, resendLostLog: throttle{every: sendLogEvery},
+		recoveredLog: throttle{every: sendLogEvery}, gaveUpLog: throttle{every: sendLogEvery},
 	}
 	port.OnReceive(b.fromLocal)
 	en.br, en.lastErr, en.refused = b, "", false
@@ -943,6 +954,8 @@ type bridge struct {
 	resendSeen    rtx.Stats
 	resentLog     throttle
 	resendLostLog throttle
+	recoveredLog  throttle
+	gaveUpLog     throttle
 
 	sendMu  sync.Mutex
 	sendLog throttle // how often a failed network send is reported
@@ -967,7 +980,7 @@ func (b *bridge) status() Status {
 	}
 	if sp := b.session.Load(); sp != nil {
 		if rs, ok := (*sp).(resender); ok {
-			st.ResendOn, st.Resend = rs.ResendOn(), rs.ResendStats()
+			st.ResendOn, st.ResendInOn, st.Resend = rs.ResendOn(), rs.ResendInOn(), rs.ResendStats()
 		}
 	}
 	return st
@@ -1155,17 +1168,21 @@ func (s relaySession) Close() error {
 }
 
 func (s relaySession) ResendOn() bool         { return s.relay.Resend() }
+func (s relaySession) ResendInOn() bool       { return s.relay.ResendIn() }
 func (s relaySession) ResendStats() rtx.Stats { return s.relay.Stats() }
 
 // resendReport says what the session's resend did since it was last looked at:
 // packets the network lost on their way to the endpoint and that were sent
 // again (info), and packets the endpoint asked for that were no longer held, so
-// that what they carried was lost after all (warning). Each the first time at
-// once, then at most one line per sendLogEvery, with the count.
+// that what they carried was lost after all (warning). The same for the other
+// direction: packets from the endpoint that were missing and came after all (info),
+// and those that did not (warning). Each the first time at once, then at most one
+// line per sendLogEvery, with the count.
 func (b *bridge) resendReport(rs resender) {
 	st := rs.ResendStats()
 	resent, lost := st.Resent-b.resendSeen.Resent, st.Evicted-b.resendSeen.Evicted
 	failed := st.WriteFailed - b.resendSeen.WriteFailed
+	recovered, gaveUp := st.Recovered-b.resendSeen.Recovered, st.GaveUp-b.resendSeen.GaveUp
 	b.resendSeen = st
 	if failed > 0 && !rs.ResendOn() {
 		// Without resend, a packet the relay could not write is gone, as one the
@@ -1183,6 +1200,18 @@ func (b *bridge) resendReport(rs resender) {
 		if loud, n := b.resendLostLog.hit(now, lost); loud {
 			b.e.log.Warn("the network lost packets on their way to the endpoint, and they could not be sent again; the endpoint dropped what they carried",
 				"name", b.name, "requests", n)
+		}
+	}
+	if recovered > 0 {
+		if loud, n := b.recoveredLog.hit(now, recovered); loud {
+			b.e.log.Info("the network lost packets on their way from the endpoint; they were recovered",
+				"name", b.name, "recovered", n, "slowest", st.WorstRecovery.Round(time.Millisecond))
+		}
+	}
+	if gaveUp > 0 {
+		if loud, n := b.gaveUpLog.hit(now, gaveUp); loud {
+			b.e.log.Warn("the network lost packets on their way from the endpoint, and they could not be recovered; a SysEx message they were part of was dropped",
+				"name", b.name, "gave_up", n)
 		}
 	}
 }
@@ -1525,11 +1554,9 @@ func (b *bridge) run() {
 		b.e.mu.Unlock()
 		b.setState(Connected, "")
 		rs, _ := sess.(resender)
-		resend := "off"
-		if rs != nil && rs.ResendOn() {
-			resend = "on"
-		}
-		b.e.log.Info("session established", "name", b.name, "host", host, "port", ep.Port, "resend", resend)
+		onOff := map[bool]string{true: "on", false: "off"}
+		b.e.log.Info("session established", "name", b.name, "host", host, "port", ep.Port,
+			"resend", onOff[rs != nil && rs.ResendOn()], "resend_in", onOff[rs != nil && rs.ResendInOn()])
 
 		var why string
 		dropped, ended := false, false

@@ -9,11 +9,11 @@
 // on loopback: it adds the capability trailer to the Client's invitations,
 // keeps what the Client sends in a history, and sends packets again when the
 // endpoint asks (XR) or when its probe (XT) finds the endpoint missed the tail
-// of a burst. If the endpoint's OK has no trailer, the relay only passes
-// packets through.
-//
-// This first phase only sends with resend (flag SEND). What the endpoint sends
-// is passed to the Client unchanged.
+// of a burst (sender.go). In the other direction it asks the endpoint for the
+// packets that are missing, and holds what comes after them until they are there
+// or given up, so that the Client gets every packet unchanged and in order
+// (receiver.go). Each direction is on only if the endpoint's OK says so. If the OK
+// has no trailer, the relay only passes packets through.
 package rtx
 
 import (

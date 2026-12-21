@@ -42,19 +42,29 @@ const (
 	outData   outKind = iota // a data packet, the first time
 	outResend                // a data packet again, asked for
 	outXT                    // a probe or "no longer held"
+	outXR                    // a request or acknowledgement (from the receiver)
 )
 
-// Stats counts what the sending side did in one session.
+// Stats counts what resend did in one session, in both directions.
 type Stats struct {
+	// To the endpoint (sender).
 	Sent    uint64 // data packets sent to the endpoint the first time
 	Resent  uint64 // data packets sent again because the endpoint asked
 	Probes  uint64 // XT probes sent, when the endpoint had not confirmed the last packet
 	XR      uint64 // requests and acknowledgements received from the endpoint
 	Evicted uint64 // requests for a packet no longer held: the endpoint gives that up, and it is lost
 
+	// From the endpoint (receiver).
+	Recovered     uint64        // packets that were missing and came after all: sent again, or only overtaken by others
+	GaveUp        uint64        // packets that did not come in time, or that the endpoint no longer had: lost
+	DupIn         uint64        // packets that came again and were dropped
+	Asked         uint64        // requests and acknowledgements sent to the endpoint
+	WorstRecovery time.Duration // the longest a packet in Recovered was missing
+
 	// Filled in by the relay.
-	WriteFailed uint64 // packets the relay could not write to the endpoint (resent when asked, if resend is on)
-	LossDropped uint64 // packets lost on purpose (EMMTERM_LOSS)
+	WriteFailed   uint64 // packets the relay could not write to the endpoint (resent when asked, if resend is on)
+	LossDropped   uint64 // packets lost on purpose on their way to the endpoint (EMMTERM_LOSS)
+	LossInDropped uint64 // and on their way from it (EMMTERM_LOSS_IN)
 }
 
 type held struct {

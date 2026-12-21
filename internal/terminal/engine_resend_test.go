@@ -50,16 +50,24 @@ func TestResendIsOfferedToEndpointsWithTheTXTKey(t *testing.T) {
 type fakeResendSession struct {
 	*fakeSession
 	mu sync.Mutex
-	on bool
+	on bool // both directions
 	st rtx.Stats
 }
 
 func (s *fakeResendSession) ResendOn() bool         { s.mu.Lock(); defer s.mu.Unlock(); return s.on }
+func (s *fakeResendSession) ResendInOn() bool       { return s.ResendOn() }
 func (s *fakeResendSession) ResendStats() rtx.Stats { s.mu.Lock(); defer s.mu.Unlock(); return s.st }
 func (s *fakeResendSession) add(resent, evicted uint64) {
 	s.mu.Lock()
 	s.st.Resent += resent
 	s.st.Evicted += evicted
+	s.mu.Unlock()
+}
+func (s *fakeResendSession) addIn(recovered, gaveUp uint64, worst time.Duration) {
+	s.mu.Lock()
+	s.st.Recovered += recovered
+	s.st.GaveUp += gaveUp
+	s.st.WorstRecovery = worst
 	s.mu.Unlock()
 }
 
@@ -86,8 +94,8 @@ func TestResendCountersReachStatusAndTheLog(t *testing.T) {
 	h.fd.events <- added(withTXT(endpointFor("Pi", 5004), map[string]string{"emx": "1"}))
 	h.waitState("Pi", Connected)
 	waitFor(t, "the session line", func() bool { return len(rec.findPrefix("session established")) > 0 })
-	if l := rec.findPrefix("session established"); len(l) != 1 || l[0].attrs["resend"] != "on" {
-		t.Fatalf("%+v, want one line with resend=on", l)
+	if l := rec.findPrefix("session established"); len(l) != 1 || l[0].attrs["resend"] != "on" || l[0].attrs["resend_in"] != "on" {
+		t.Fatalf("%+v, want one line with resend=on and resend_in=on", l)
 	}
 	mu.Lock()
 	s := rs
@@ -127,6 +135,32 @@ func TestResendCountersReachStatusAndTheLog(t *testing.T) {
 	if st, _ := h.status("Pi"); st.Resend.Resent != 9 || st.Resend.Evicted != 1 {
 		t.Errorf("Status %+v", st.Resend)
 	}
+
+	// The other direction, with intervals of its own.
+	const recoveredMsg, gaveUpMsg = "the network lost packets on their way from the endpoint; they were recovered", "the network lost packets on their way from the endpoint, and they"
+	s.addIn(7, 0, 12*time.Millisecond)
+	waitFor(t, "the first recovered line", func() bool { return len(lines(recoveredMsg, slog.LevelInfo)) == 1 })
+	if l := lines(recoveredMsg, slog.LevelInfo)[0]; l.attrs["recovered"] != "7" || l.attrs["slowest"] != "12ms" || l.attrs["name"] != "Pi" {
+		t.Errorf("%+v", l)
+	}
+	s.addIn(2, 3, 70*time.Millisecond)
+	waitFor(t, "the first gave-up line", func() bool { return len(lines(gaveUpMsg, slog.LevelWarn)) == 1 })
+	if l := lines(gaveUpMsg, slog.LevelWarn)[0]; l.attrs["gave_up"] != "3" {
+		t.Errorf("%+v", l)
+	}
+	settle()
+	if n := len(lines(recoveredMsg, slog.LevelInfo)); n != 1 {
+		t.Errorf("%d recovered lines inside the interval, want 1", n)
+	}
+	clock.advance(sendLogEvery)
+	s.addIn(1, 0, 70*time.Millisecond)
+	waitFor(t, "the second recovered line", func() bool { return len(lines(recoveredMsg, slog.LevelInfo)) == 2 })
+	if l := lines(recoveredMsg, slog.LevelInfo)[1]; l.attrs["recovered"] != "3" {
+		t.Errorf("second line %+v, want the 3 since the first", l)
+	}
+	if st, _ := h.status("Pi"); !st.ResendInOn || st.Resend.Recovered != 10 || st.Resend.GaveUp != 3 || st.Resend.WorstRecovery != 70*time.Millisecond {
+		t.Errorf("Status: in %v, %+v", st.ResendInOn, st.Resend)
+	}
 }
 
 // The default Dial with resend, to an endpoint that does not have it (an
@@ -145,7 +179,7 @@ func TestDefaultDialThroughTheRelayToAnEndpointWithoutResend(t *testing.T) {
 	if !ok {
 		t.Fatal("the session is not the relay's")
 	}
-	if rs.ResendOn() {
+	if rs.ResendOn() || rs.ResendInOn() {
 		t.Error("resend on with an endpoint that does not have it")
 	}
 	if _, ok := sess.(sendFailureCounter); !ok {
@@ -164,7 +198,7 @@ func TestDefaultDialThroughTheRelayToAnEndpointWithoutResend(t *testing.T) {
 	}
 	sess.Close()
 	waitFor(t, "the endpoint to see the BY", func() bool { return len(r.srv.Peers()) == 0 })
-	if st := rs.ResendStats(); st.Sent != 0 || st.Probes != 0 {
+	if st := rs.ResendStats(); st != (rtx.Stats{}) {
 		t.Errorf("a pass-through counted %+v", st)
 	}
 }

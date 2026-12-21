@@ -151,28 +151,44 @@ comes, so a librarian that waits for an answer times out.
 
 The router (Esben's MIDI Server, `../esbens-midi-server`) announces `emx=1` in the TXT record
 of each of its endpoints. To such an endpoint `emmterm` runs the session through a relay on
-127.0.0.1 (`internal/rtx`). The relay keeps the last 512 packets it sent (at most 1 MiB), offers
-resend in the invitation, and, if the router's answer agrees, sends a packet again when the
-router asks for it (at most 16 per request, the first 4 at once, then 2 ms apart). A probe
-20 ms after the last packet (then 60, 140, 300 and 620 ms after it, then every 640 ms for about
-10 s, until the router confirms it) catches a lost tail. The router holds a gap for up to 600 ms and then gives up as it
-always did. A loss typically costs one round trip, a lost tail 20 ms more. The extension's
-bytes are in the router's repo, `docs/rtp-resend-wire.md`.
+127.0.0.1 (`internal/rtx`), which offers resend in the invitation. The router's answer says for
+each direction whether it agrees. The extension's bytes are in the router's repo,
+`docs/rtp-resend-wire.md`.
 
-- Only what this computer sends is covered so far. What the router sends is passed on unchanged,
-  and is lost as before.
+**To the router** (uploads): the relay keeps the last 512 packets it sent (at most 1 MiB) and
+sends a packet again when the router asks for it (at most 16 per request, the first 4 at once,
+then 2 ms apart). A probe 20 ms after the last packet (then 60, 140, 300 and 620 ms after it,
+then every 640 ms for about 10 s, until the router confirms it) catches a lost tail. The router
+holds a gap for up to 600 ms and then gives up as it always did. A loss typically costs one round
+trip, a lost tail 20 ms more.
+
+**From the router** (downloads): when a packet is missing, the relay asks for it at once, and
+again after 50, 100 and 200 ms. What comes after it waits in the relay, so applications get
+everything in order. The router probes for a lost tail in the same way. A packet that has not
+come after 600 ms, or that the router no longer has, is given up: what waited is passed on, and a
+SysEx message the packet was part of is dropped, as before. At most 128 packets or 256 KB wait
+(600 ms of a 35 KB/s dump and MIDI clock are about 90 packets and 25 KB); more than that gives up
+the oldest gap early. While nothing is missing nothing waits. The router keeps only about 0.17 s
+of a dump, so on a Wi-Fi link with a round trip of 50 ms or more the first packets of a long
+loss can be gone already.
+
 - Every other endpoint (a Mac, rtpMIDI, the mainframe, a router without it) has no `emx=1` and
-  gets no relay: the same bytes as before.
-- The session line in the log says `resend=on` or `resend=off`. Packets sent again are logged at
-  info level, requests for packets no longer held (what they carried is lost) as a warning; each
-  at most once per 10 s, with the count. `Status.ResendOn` and `Status.Resend` have the counters.
+  gets no relay: the same bytes as before. A router that only receives with resend sends as it
+  always did, and what it sends is passed on at once.
+- The session line in the log says `resend=on` or `resend=off` for what goes to the router, and
+  `resend_in=on` or `off` for what comes from it. Packets sent again and packets recovered are
+  logged at info level (with the slowest recovery of the session), packets that were lost after
+  all as a warning; each at most once per 10 s, with the count. `Status.ResendOn`,
+  `Status.ResendInOn` and `Status.Resend` have the counters. A packet that was only overtaken by
+  another counts as recovered too.
 - `--no-resend` switches it off.
-- The first packet of a session cannot be recovered: the router does not know it is missing.
-- For tests only, `EMMTERM_LOSS` makes the relay lose packets on their way to the router, for
-  example `EMMTERM_LOSS=pct:2,tail:8/20 bin/emmterm run`: `pct:N` percent at random, `burst:N` in
-  a row per loss, `tail:N/MS` the last N data packets before every pause of MS ms, `drop:SEQ` the
-  first sending of one RTP seq, `seed:N` (see `internal/rtx/loss.go`). Each session with resend
-  offered logs it as a warning.
+- The first packet of a session cannot be recovered: the receiver does not know it is missing.
+- For tests only, `EMMTERM_LOSS` makes the relay lose packets on their way to the router and
+  `EMMTERM_LOSS_IN` packets on their way from it, for example
+  `EMMTERM_LOSS=pct:2,tail:8/20 EMMTERM_LOSS_IN=pct:1,burst:7 bin/emmterm run`: `pct:N` percent at
+  random, `burst:N` in a row per loss, `tail:N/MS` the last N data packets before every pause of
+  MS ms, `drop:SEQ` the first sending of one RTP seq, `seed:N` (see `internal/rtx/loss.go`). Each
+  session with resend offered logs it as a warning.
 
 ## The router's USB ports (`usb`)
 
@@ -310,12 +326,15 @@ address, the first address of an interface changing makes the discoverer rejoin 
 
 ## What has not
 
-- **Packet resend against the real router.** `internal/rtx` is tested against the wire
-  document's byte vectors and, on loopback, against a model of the router's receiving side in
-  front of an unchanged RTP-MIDI server (1 MB of 9383-byte SysEx blocks with packets lost at
-  random and at the end of every block: all intact, none given up), and in front of an unchanged
-  server alone (pass-through, nothing of the extension sent). Not yet against the router's
-  firmware, nor over Wi-Fi.
+- **Packet resend from the real router** (downloads). `internal/rtx` is tested against the wire
+  document's byte vectors, against a model of the router on a fake clock (bursts, lost tails, lost
+  requests, random loss, reordering and duplicates), and on loopback against the same model in
+  front of an unchanged RTP-MIDI server: 9383-byte SysEx blocks both ways at once with packets
+  lost at random and at the end of every burst, and a 35 KB/s download that loses 7 and 5 packets
+  in a row, all intact; a router that only receives with resend; and an unchanged server alone
+  (pass-through, nothing of the extension sent). The sending side (uploads) has run against the
+  real router over Wi-Fi: an 11.8 MB pack upload with 1 % loss, 1184
+  recovered and none given up. The receiving side has not.
 - **`emmterm usb` against the real router**, on every platform. Built and host-tested:
   `internal/usbbridge` against fakes (names, both directions, SysEx, grace, endpoints changing
   under one name, held notes, retries, dead ports); the port-name forms of Linux and WinMM;
@@ -356,9 +375,9 @@ address, the first address of an interface changing makes the discoverer rejoin 
 - The mainframe has no RTP-MIDI recovery journal, and the copied client does not release
   notes when a UDP packet is lost: a lost Note Off inside a live session can stick, and a
   lost packet drops the SysEx dump it was part of (the receiver never passes a damaged one on).
-  Use wired Ethernet for patch transfers. Towards the router a lost packet is sent again
-  instead (see "Packet resend with the router"); from the router, and to every other endpoint,
-  it is lost as described.
+  Use wired Ethernet for patch transfers. With the router a lost packet is sent again
+  instead (see "Packet resend with the router"); with every other endpoint it is lost as
+  described.
   (Upstream fix, for the mainframe repo: in `rtpmidi.Dial` set `c.l.releaseOnLoss =
   cfg.ReleaseNotesOnLoss`, and deliver the notes released at shutdown through `OnMIDI`.)
 - **Without the macOS driver, big SysEx dumps to applications are slow on macOS** (7.9 KB/s): see

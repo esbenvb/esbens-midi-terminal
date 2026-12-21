@@ -8,12 +8,17 @@ import (
 	"time"
 )
 
-// LossEnv is the environment variable that makes the relay lose packets on
-// purpose, for the lab. See ParseLoss.
-const LossEnv = "EMMTERM_LOSS"
+// The environment variables that make the relay lose packets on purpose, for the
+// lab: LossEnv on their way to the endpoint, LossInEnv on their way from it. See
+// ParseLoss.
+const (
+	LossEnv   = "EMMTERM_LOSS"
+	LossInEnv = "EMMTERM_LOSS_IN"
+)
 
-// Loss drops packets on their way to the endpoint, to try resend out. It is set
-// with EMMTERM_LOSS, items separated by commas:
+// Loss drops packets in one direction, to try resend out. It is set with
+// EMMTERM_LOSS (to the endpoint) or EMMTERM_LOSS_IN (from it), items separated by
+// commas:
 //
 //	pct:N      lose each packet with a probability of N percent (N may have decimals)
 //	burst:N    each loss that pct starts takes N packets in a row (default 1)
@@ -21,9 +26,11 @@ const LossEnv = "EMMTERM_LOSS"
 //	drop:SEQ   lose the first sending of the data packet with this RTP seq (repeatable; 0x for hex)
 //	seed:N     seed of the random numbers, for a run that can be repeated
 //
-// Only what goes to the endpoint is touched, and only data packets and XT, not
-// the session's own commands (IN, BY, CK, RS). tail and drop touch only the first
-// sending of a data packet, never a resend. tail holds back the last N data
+// Only data packets, XR and XT are touched, not the session's own commands (IN, OK,
+// BY, CK, RS). EMMTERM_LOSS takes the data packets and XT of the sending side and the
+// XR of the receiving side; EMMTERM_LOSS_IN takes the endpoint's data packets and XT,
+// before the receiving side sees them. tail and drop touch only the first sending of
+// a data packet, never a resend. tail holds back the last N data
 // packets until the next one comes, so it delays a stream by N packets. Not safe
 // for concurrent use: the relay holds its lock around every call.
 type Loss struct {
@@ -41,7 +48,8 @@ type Loss struct {
 	Dropped uint64
 }
 
-// ParseLoss reads an EMMTERM_LOSS value. An empty one is no loss (nil).
+// ParseLoss reads an EMMTERM_LOSS or EMMTERM_LOSS_IN value. An empty one is no loss
+// (nil).
 func ParseLoss(s string) (*Loss, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -52,9 +60,9 @@ func ParseLoss(s string) (*Loss, error) {
 	for _, item := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '|' || r == ' ' }) {
 		k, v, ok := strings.Cut(item, ":")
 		if !ok {
-			return nil, fmt.Errorf("%s: %q is not key:value", LossEnv, item)
+			return nil, fmt.Errorf("loss setting: %q is not key:value", item)
 		}
-		bad := func() error { return fmt.Errorf("%s: bad %s value %q", LossEnv, k, v) }
+		bad := func() error { return fmt.Errorf("loss setting: bad %s value %q", k, v) }
 		switch k {
 		case "pct":
 			f, err := strconv.ParseFloat(v, 64)
@@ -89,7 +97,7 @@ func ParseLoss(s string) (*Loss, error) {
 			}
 			seed = n
 		default:
-			return nil, fmt.Errorf("%s: unknown item %q (pct, burst, tail, drop, seed)", LossEnv, k)
+			return nil, fmt.Errorf("loss setting: unknown item %q (pct, burst, tail, drop, seed)", k)
 		}
 	}
 	l.rnd = rand.New(rand.NewPCG(seed, seed^0x9E3779B97F4A7C15))
