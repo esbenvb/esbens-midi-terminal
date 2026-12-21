@@ -254,3 +254,13 @@ func TestOnlyFilterSaysWhatItTurnsAway(t *testing.T) {
 		t.Error("--include-local did not include it")
 	}
 }
+
+// --no-resend is the kill switch of packet resend with the box.
+func TestNoResendFlag(t *testing.T) {
+	if o, err := parseRun(nil); err != nil || o.noResend {
+		t.Fatalf("default: noResend %v, %v; want resend offered", o.noResend, err)
+	}
+	if o, err := parseRun([]string{"--no-resend"}); err != nil || !o.noResend {
+		t.Errorf("--no-resend: noResend %v, %v", o.noResend, err)
+	}
+}

@@ -21,7 +21,8 @@ bin/emmterm driver install               # macOS, once: big SysEx dumps at full 
 `--grace` (how long the port of an endpoint that is gone from discovery is kept once no
 session to it is up, default 15 s), `--include-local` (also bridge services announced from
 this computer, normally skipped: this Mac's own Network MIDI session, a locally running
-`emmd`), `--log-level`. Every log line starts with a timestamp. `run`, `browse` and `list`
+`emmd`), `--no-resend` (never offer packet resend to the router, see "Packet resend with the
+router"), `--log-level`. Every log line starts with a timestamp. `run`, `browse` and `list`
 reject arguments after the flags with the usage text and exit status 2 (`--only JT MINI`
 must be `--only 'JT MINI'`), and so does an `--only` with nothing in it (`--only ''`, which
 would otherwise mean "no filter"); with `--only`, each endpoint it turns away is logged once
@@ -141,6 +142,37 @@ Other behaviour worth knowing:
   lower case (`JT MINI` to `Jt Mini`) is **not noticed**: the system DNS-SD keeps the old
   spelling (also after `emmterm` is restarted). Rename the alias to something else, wait a
   few seconds, then to the spelling you want. Linux and Windows treat it as an ordinary rename.
+
+### Packet resend with the router
+
+Wi-Fi loses a packet now and then. A packet lost in the middle of a SysEx dump makes the
+receiver drop the whole dump, and a lost last packet is not noticed at all until the next one
+comes, so a librarian that waits for an answer times out.
+
+The router (Esben's MIDI Server, `../esbens-midi-server`) announces `emx=1` in the TXT record
+of each of its endpoints. To such an endpoint `emmterm` runs the session through a relay on
+127.0.0.1 (`internal/rtx`). The relay keeps the last 512 packets it sent (at most 1 MiB), offers
+resend in the invitation, and, if the router's answer agrees, sends a packet again when the
+router asks for it (at most 16 per request, the first 4 at once, then 2 ms apart). A probe
+20 ms after the last packet (then 60, 140, 300 and 620 ms after it, then every 640 ms for about
+10 s, until the router confirms it) catches a lost tail. The router holds a gap for up to 600 ms and then gives up as it
+always did. A loss typically costs one round trip, a lost tail 20 ms more. The extension's
+bytes are in the router's repo, `docs/rtp-resend-wire.md`.
+
+- Only what this computer sends is covered so far. What the router sends is passed on unchanged,
+  and is lost as before.
+- Every other endpoint (a Mac, rtpMIDI, the mainframe, a router without it) has no `emx=1` and
+  gets no relay: the same bytes as before.
+- The session line in the log says `resend=on` or `resend=off`. Packets sent again are logged at
+  info level, requests for packets no longer held (what they carried is lost) as a warning; each
+  at most once per 10 s, with the count. `Status.ResendOn` and `Status.Resend` have the counters.
+- `--no-resend` switches it off.
+- The first packet of a session cannot be recovered: the router does not know it is missing.
+- For tests only, `EMMTERM_LOSS` makes the relay lose packets on their way to the router, for
+  example `EMMTERM_LOSS=pct:2,tail:8/20 bin/emmterm run`: `pct:N` percent at random, `burst:N` in
+  a row per loss, `tail:N/MS` the last N data packets before every pause of MS ms, `drop:SEQ` the
+  first sending of one RTP seq, `seed:N` (see `internal/rtx/loss.go`). Each session with resend
+  offered logs it as a warning.
 
 ## The router's USB ports (`usb`)
 
@@ -278,6 +310,12 @@ address, the first address of an interface changing makes the discoverer rejoin 
 
 ## What has not
 
+- **Packet resend against the real router.** `internal/rtx` is tested against the wire
+  document's byte vectors and, on loopback, against a model of the router's receiving side in
+  front of an unchanged RTP-MIDI server (1 MB of 9383-byte SysEx blocks with packets lost at
+  random and at the end of every block: all intact, none given up), and in front of an unchanged
+  server alone (pass-through, nothing of the extension sent). Not yet against the router's
+  firmware, nor over Wi-Fi.
 - **`emmterm usb` against the real router**, on every platform. Built and host-tested:
   `internal/usbbridge` against fakes (names, both directions, SysEx, grace, endpoints changing
   under one name, held notes, retries, dead ports); the port-name forms of Linux and WinMM;
@@ -317,7 +355,10 @@ address, the first address of an interface changing makes the discoverer rejoin 
   minimal `.app` with `NSLocalNetworkUsageDescription` and `NSBonjourServices = [_apple-midi._udp]`.
 - The mainframe has no RTP-MIDI recovery journal, and the copied client does not release
   notes when a UDP packet is lost: a lost Note Off inside a live session can stick, and a
-  lost packet can corrupt a large SysEx dump. Use wired Ethernet for patch transfers.
+  lost packet drops the SysEx dump it was part of (the receiver never passes a damaged one on).
+  Use wired Ethernet for patch transfers. Towards the router a lost packet is sent again
+  instead (see "Packet resend with the router"); from the router, and to every other endpoint,
+  it is lost as described.
   (Upstream fix, for the mainframe repo: in `rtpmidi.Dial` set `c.l.releaseOnLoss =
   cfg.ReleaseNotesOnLoss`, and deliver the notes released at shutdown through `OnMIDI`.)
 - **Without the macOS driver, big SysEx dumps to applications are slow on macOS** (7.9 KB/s): see
@@ -375,6 +416,7 @@ address, the first address of an interface changing makes the discoverer rejoin 
 ```
 cmd/emmterm            thin main: flags, logging, signals
 internal/terminal      the engine: per-endpoint bridge, redial, retry, grace period; no UI, no platform code
+internal/rtx           packet resend with the router: a relay between the RTP-MIDI client and the endpoint
 internal/discover      Discoverer interface; macOS: system DNS-SD (cgo); elsewhere: adapter for internal/mdns
 internal/mdns          pure-Go mDNS/DNS-SD browser (Linux, Windows; macOS without cgo)
 internal/vport         Backend/Port interfaces; CoreMIDI, ALSA sequencer, teVirtualMIDI; a stub for the rest

@@ -14,6 +14,7 @@ func TestParseTXT(t *testing.T) {
 		{nil, map[string]string{}},
 		{[]byte{0}, map[string]string{}}, // an empty string is the "no TXT" record
 		{[]byte("\x05emm=1"), map[string]string{"emm": "1"}},
+		{[]byte("\x05emx=1"), map[string]string{"emx": "1"}}, // the box offers resend (see internal/terminal)
 		{[]byte("\x05emm=1\x07ver=0.1"), map[string]string{"emm": "1", "ver": "0.1"}},
 		{[]byte("\x03abc"), map[string]string{"abc": ""}},
 		{[]byte("\x05a=b=c"), map[string]string{"a": "b=c"}},

@@ -374,7 +374,9 @@ func TestAcceptFilter(t *testing.T) {
 }
 
 func TestPortNamesAreVerbatim(t *testing.T) {
-	failDial := func(context.Context, string, int, rtpmidi.Handler) (Session, error) { return nil, errors.New("down") }
+	failDial := func(context.Context, string, int, DialOpts, rtpmidi.Handler) (Session, error) {
+		return nil, errors.New("down")
+	}
 	h := start(t, Config{Dial: failDial, Grace: 50 * time.Millisecond})
 	for _, n := range namematrix.Names {
 		h.fd.events <- discover.Event{Kind: discover.Added, Endpoint: endpointFor(n, 1)}

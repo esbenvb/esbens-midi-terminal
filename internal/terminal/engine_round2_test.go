@@ -289,7 +289,7 @@ func TestFailedSendsAreCountedAndReportedWithoutFlooding(t *testing.T) {
 func TestClientSessionCountsFailedWrites(t *testing.T) {
 	r := startRemote(t, "Real", 0)
 	e := New(Config{Log: quiet()}, newFakeDisc(), newFakeBackend()) // not debugging: the client's debug lines are discarded
-	sess, err := e.cfg.Dial(context.Background(), "127.0.0.1", r.ctrl, rtpmidi.Handler{OnMIDI: func(rtpmidi.PeerInfo, []byte) {}})
+	sess, err := e.cfg.Dial(context.Background(), "127.0.0.1", r.ctrl, DialOpts{}, rtpmidi.Handler{OnMIDI: func(rtpmidi.PeerInfo, []byte) {}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -607,7 +607,7 @@ func TestRepeatedFailedConnectsAreLoudOnlyOnce(t *testing.T) {
 	rec, log := newRecorder()
 	clock := newFakeClock()
 	var n atomic.Int32
-	dial := func(_ context.Context, host string, port int, _ rtpmidi.Handler) (Session, error) {
+	dial := func(_ context.Context, host string, port int, _ DialOpts, _ rtpmidi.Handler) (Session, error) {
 		if n.Add(1)%2 == 0 { // the text alternates, as the real client's does
 			return nil, errors.New("context deadline exceeded")
 		}
@@ -666,7 +666,7 @@ func TestAFailedConnectAfterASuccessIsLoudAgain(t *testing.T) {
 	var n atomic.Int32
 	var sess *fakeSession
 	var mu sync.Mutex
-	dial := func(_ context.Context, _ string, _ int, h rtpmidi.Handler) (Session, error) {
+	dial := func(_ context.Context, _ string, _ int, _ DialOpts, h rtpmidi.Handler) (Session, error) {
 		switch n.Add(1) {
 		case 4: // after three failures, one that works
 			s := &fakeSession{h: h, done: make(chan struct{})}

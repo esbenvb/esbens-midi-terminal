@@ -54,6 +54,7 @@ import (
 
 	"emmterm/internal/discover"
 	"emmterm/internal/rtpmidi"
+	"emmterm/internal/rtx"
 	"emmterm/internal/vport"
 )
 
@@ -79,7 +80,21 @@ type Session interface {
 
 // DialFunc opens a session to host:controlPort. The handler receives what the
 // remote endpoint sends.
-type DialFunc func(ctx context.Context, host string, controlPort int, h rtpmidi.Handler) (Session, error)
+type DialFunc func(ctx context.Context, host string, controlPort int, opts DialOpts, h rtpmidi.Handler) (Session, error)
+
+// DialOpts are what the engine knows about an endpoint that the session needs.
+type DialOpts struct {
+	// Resend: the endpoint offers packet resend (TXT key emx=1, the router) and
+	// it is not switched off (Config.NoResend). The default Dial then runs the
+	// session through internal/rtx, which adds resend if the endpoint agrees.
+	Resend bool
+}
+
+// resender is implemented by a Session that runs through the resend relay.
+type resender interface {
+	ResendOn() bool // the endpoint agreed
+	ResendStats() rtx.Stats
+}
 
 // State is where one endpoint's bridge currently stands.
 type State int
@@ -119,6 +134,10 @@ type Status struct {
 	// counts chunks from the endpoint that the local port refused. It is a
 	// health indicator, not a message count.
 	RxDropped uint64
+	// ResendOn: the session resends what the network lost on its way to the
+	// endpoint (see internal/rtx). Resend is what that did in this session.
+	ResendOn bool
+	Resend   rtx.Stats
 }
 
 // Config configures an Engine.
@@ -132,8 +151,11 @@ type Config struct {
 	// Grace is how long a vanished endpoint's port is kept. Default 15 s. The
 	// port is kept for as long as its session is still up, however long.
 	Grace time.Duration
-	// Dial opens sessions. Default: rtpmidi.Dial.
+	// Dial opens sessions. Default: rtpmidi.Dial, through the resend relay
+	// (internal/rtx) when DialOpts.Resend.
 	Dial DialFunc
+	// NoResend never offers packet resend, not even to an endpoint that has it.
+	NoResend bool
 	// Backoff is the pause before re-attempt number n (1, 2, ...) of a session,
 	// and of creating a local port that could not be created. Default: 500 ms
 	// doubling up to 10 s. Port attempts are spread by about 25% either way.
@@ -146,6 +168,7 @@ type Config struct {
 	shutdownTimeout time.Duration    // overall bound on closing everything at shutdown (20 s)
 	stopWait        time.Duration    // how long a closing bridge may take to end its session (10 s)
 	now             func() time.Time // the clock for log rate limits (time.Now)
+	statsEvery      time.Duration    // how often a session's resend counters are looked at (1 s)
 }
 
 // Engine bridges discovered endpoints to local virtual ports.
@@ -226,6 +249,9 @@ func New(cfg Config, d discover.Discoverer, vb vport.Backend) *Engine {
 	if cfg.stopWait <= 0 {
 		cfg.stopWait = 10 * time.Second
 	}
+	if cfg.statsEvery <= 0 {
+		cfg.statsEvery = time.Second
+	}
 	e := &Engine{
 		cfg: cfg, d: d, vb: vb, log: cfg.Log, entries: map[string]*entry{}, reported: map[string]string{},
 		others: map[string]discover.Endpoint{}, pending: map[string]string{}, now: cfg.now,
@@ -234,20 +260,39 @@ func New(cfg Config, d discover.Discoverer, vb vport.Backend) *Engine {
 		e.now = time.Now
 	}
 	if cfg.Dial == nil {
-		e.cfg.Dial = func(ctx context.Context, host string, port int, h rtpmidi.Handler) (Session, error) {
+		lossSpec := os.Getenv(rtx.LossEnv)
+		if _, err := rtx.ParseLoss(lossSpec); err != nil {
+			e.log.Error("ignoring a bad "+rtx.LossEnv, "err", err)
+			lossSpec = ""
+		}
+		e.cfg.Dial = func(ctx context.Context, host string, port int, opts DialOpts, h rtpmidi.Handler) (Session, error) {
 			fails := &writeFailures{}
-			c, err := rtpmidi.Dial(ctx, rtpmidi.Config{
+			cfg := rtpmidi.Config{
 				Name: e.cfg.LocalName,
 				// The client ignores this (review finding c5), so the engine releases
 				// held notes itself, see bridge.endSession. It is kept so that a client
 				// that honours it needs no change here.
 				ReleaseNotesOnLoss: true,
 				Logger:             e.protocolLog(fails),
-			}, host, port, h)
+			}
+			if !opts.Resend {
+				c, err := rtpmidi.Dial(ctx, cfg, host, port, h)
+				if err != nil {
+					return nil, err
+				}
+				return clientSession{c, fails}, nil
+			}
+			loss, _ := rtx.ParseLoss(lossSpec) // a fresh one for every session
+			r, err := rtx.Listen(rtx.Config{Host: host, Port: port, Flags: rtx.FlagSend, Loss: loss, Log: e.relayLog()})
 			if err != nil {
 				return nil, err
 			}
-			return clientSession{c, fails}, nil
+			c, err := rtpmidi.Dial(ctx, cfg, "127.0.0.1", r.CtrlPort(), h)
+			if err != nil {
+				r.Close()
+				return nil, err
+			}
+			return relaySession{clientSession{c, fails}, r}, nil
 		}
 	}
 	return e
@@ -663,6 +708,7 @@ func (e *Engine) install(en *entry, port vport.Port) {
 		held:      newHeldNotes(),
 		dialFails: dialLog{q: throttle{every: dialReminder}},
 		sendLog:   throttle{every: sendLogEvery},
+		resentLog: throttle{every: sendLogEvery}, resendLostLog: throttle{every: sendLogEvery},
 	}
 	port.OnReceive(b.fromLocal)
 	en.br, en.lastErr, en.refused = b, "", false
@@ -892,6 +938,12 @@ type bridge struct {
 
 	dialFails dialLog // only touched by run
 
+	// What the session's resend counters were when last looked at, and how often
+	// a change is reported. Only touched by run.
+	resendSeen    rtx.Stats
+	resentLog     throttle
+	resendLostLog throttle
+
 	sendMu  sync.Mutex
 	sendLog throttle // how often a failed network send is reported
 }
@@ -908,11 +960,17 @@ func (b *bridge) status() Status {
 	if b.session.Load() != nil && b.sessHost != "" {
 		host, port = b.sessHost, b.sessPort // not what discovery says now, but what the session uses
 	}
-	return Status{
+	st := Status{
 		Name: b.name, State: b.state, Host: host, Port: port, Since: b.since,
 		Connects: b.connects, LastError: b.lastErr,
 		RxDropped: b.rxDropped.Load() + b.port.Stats().RxDropped,
 	}
+	if sp := b.session.Load(); sp != nil {
+		if rs, ok := (*sp).(resender); ok {
+			st.ResendOn, st.Resend = rs.ResendOn(), rs.ResendStats()
+		}
+	}
+	return st
 }
 
 // setState records a change and tells the owner. detail, if not empty, becomes LastError.
@@ -1081,6 +1139,53 @@ type clientSession struct {
 }
 
 func (c clientSession) SendFailures() (uint64, string) { return c.fails.get() }
+
+// relaySession is the Session the default Dial returns for an endpoint that
+// offers resend: the client, dialled through the relay.
+type relaySession struct {
+	clientSession
+	relay *rtx.Relay
+}
+
+// Close ends the client first: the relay passes its BY on.
+func (s relaySession) Close() error {
+	err := s.clientSession.Close()
+	s.relay.Close()
+	return err
+}
+
+func (s relaySession) ResendOn() bool         { return s.relay.Resend() }
+func (s relaySession) ResendStats() rtx.Stats { return s.relay.Stats() }
+
+// resendReport says what the session's resend did since it was last looked at:
+// packets the network lost on their way to the endpoint and that were sent
+// again (info), and packets the endpoint asked for that were no longer held, so
+// that what they carried was lost after all (warning). Each the first time at
+// once, then at most one line per sendLogEvery, with the count.
+func (b *bridge) resendReport(rs resender) {
+	st := rs.ResendStats()
+	resent, lost := st.Resent-b.resendSeen.Resent, st.Evicted-b.resendSeen.Evicted
+	failed := st.WriteFailed - b.resendSeen.WriteFailed
+	b.resendSeen = st
+	if failed > 0 && !rs.ResendOn() {
+		// Without resend, a packet the relay could not write is gone, as one the
+		// client could not write is.
+		b.sendFailed(failed, "the relay could not write to the endpoint")
+	}
+	now := b.e.now()
+	if resent > 0 {
+		if loud, n := b.resentLog.hit(now, resent); loud {
+			b.e.log.Info("the network lost packets on their way to the endpoint; they were sent again",
+				"name", b.name, "resent", n)
+		}
+	}
+	if lost > 0 {
+		if loud, n := b.resendLostLog.hit(now, lost); loud {
+			b.e.log.Warn("the network lost packets on their way to the endpoint, and they could not be sent again; the endpoint dropped what they carried",
+				"name", b.name, "requests", n)
+		}
+	}
+}
 
 // throttle limits how loudly something that repeats is reported: the first time at
 // once, and then once per interval, with how many there were in between. The zero
@@ -1381,7 +1486,8 @@ func (b *bridge) run() {
 		b.emitMu.Unlock()
 		s := &sink{b: b}
 		dctx, cancel := context.WithTimeout(b.ctx, dialTimeout)
-		sess, err := b.e.cfg.Dial(dctx, host, ep.Port, rtpmidi.Handler{OnMIDI: s.onMIDI})
+		opts := DialOpts{Resend: ep.TXT["emx"] == "1" && !b.e.cfg.NoResend}
+		sess, err := b.e.cfg.Dial(dctx, host, ep.Port, opts, rtpmidi.Handler{OnMIDI: s.onMIDI})
 		cancel()
 		if err != nil {
 			b.endSession(s)
@@ -1418,23 +1524,48 @@ func (b *bridge) run() {
 		}
 		b.e.mu.Unlock()
 		b.setState(Connected, "")
-		b.e.log.Info("session established", "name", b.name, "host", host, "port", ep.Port)
+		rs, _ := sess.(resender)
+		resend := "off"
+		if rs != nil && rs.ResendOn() {
+			resend = "on"
+		}
+		b.e.log.Info("session established", "name", b.name, "host", host, "port", ep.Port, "resend", resend)
 
 		var why string
-		dropped := false
-		select {
-		case <-sess.Done():
-			why = "session ended"
-			if err := sess.Err(); err != nil {
-				why = err.Error()
+		dropped, ended := false, false
+		b.resendSeen = rtx.Stats{}
+		var poll <-chan time.Time
+		var tk *time.Ticker
+		if rs != nil {
+			tk = time.NewTicker(b.e.cfg.statsEvery)
+			poll = tk.C
+		}
+		for !ended {
+			select {
+			case <-sess.Done():
+				why = "session ended"
+				if err := sess.Err(); err != nil {
+					why = err.Error()
+				}
+				ended = true
+			case <-b.drop:
+				dropped, ended = true, true
+			case <-poll:
+				b.resendReport(rs)
+			case <-b.ctx.Done():
+				b.session.Store(nil)
+				_ = sess.Close() // sends BY
+				b.endSession(s)
+				if rs != nil {
+					tk.Stop()
+					b.resendReport(rs)
+				}
+				return
 			}
-		case <-b.drop:
-			dropped = true
-		case <-b.ctx.Done():
-			b.session.Store(nil)
-			_ = sess.Close() // sends BY
-			b.endSession(s)
-			return
+		}
+		if rs != nil {
+			tk.Stop()
+			b.resendReport(rs)
 		}
 		b.sessionEnded() // clears the session; restarts the grace period if the endpoint is gone
 		_ = sess.Close()
@@ -1472,6 +1603,16 @@ func (e *Engine) protocolLog(fails *writeFailures) *slog.Logger {
 		h = minLevel{Handler: h, min: slog.LevelWarn}
 	}
 	return slog.New(failCounter{next: h, fails: fails})
+}
+
+// relayLog is the logger handed to the resend relay: like protocolLog's, it
+// speaks only when something is wrong unless debugging.
+func (e *Engine) relayLog() *slog.Logger {
+	h := e.log.Handler()
+	if !e.log.Enabled(context.Background(), slog.LevelDebug) {
+		h = minLevel{Handler: h, min: slog.LevelWarn}
+	}
+	return slog.New(h)
 }
 
 // failCounter is a slog.Handler that counts the client's "udp write failed"

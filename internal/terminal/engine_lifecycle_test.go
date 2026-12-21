@@ -156,12 +156,13 @@ type dialRec struct {
 	host string
 	port int
 	at   time.Time
+	opts DialOpts
 }
 
-func (d *fakeDialer) dial(_ context.Context, host string, port int, h rtpmidi.Handler) (Session, error) {
+func (d *fakeDialer) dial(_ context.Context, host string, port int, opts DialOpts, h rtpmidi.Handler) (Session, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.dials = append(d.dials, dialRec{host, port, time.Now()})
+	d.dials = append(d.dials, dialRec{host, port, time.Now(), opts})
 	if len(d.dials) <= d.failN {
 		return nil, errors.New("connection refused")
 	}

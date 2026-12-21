@@ -167,6 +167,7 @@ type runOptions struct {
 	localName    string
 	grace        time.Duration
 	includeLocal bool
+	noResend     bool
 	level        slog.Level
 }
 
@@ -179,6 +180,7 @@ func parseRun(args []string) (runOptions, error) {
 	fs.StringVar(&o.localName, "local-name", "", "session name shown to the endpoints (default: this machine's host name)")
 	fs.DurationVar(&o.grace, "grace", 15*time.Second, "keep the port of an endpoint that is gone from discovery this long after its session (if any) has ended, before removing it")
 	fs.BoolVar(&o.includeLocal, "include-local", false, "also bridge services announced from this machine (normally ignored: e.g. this Mac's own Network MIDI session)")
+	fs.BoolVar(&o.noResend, "no-resend", false, "never offer packet resend, not even to endpoints that have it (the router); a session then loses what the network loses, as with any other endpoint")
 	level := fs.String("log-level", "info", "debug, info, warn or error")
 	if err := parse(fs, args); err != nil {
 		return o, err
@@ -222,6 +224,7 @@ func run(args []string) error {
 		LocalName: o.localName,
 		Accept:    accept,
 		Grace:     o.grace,
+		NoResend:  o.noResend,
 		Log:       log, // every state change is logged by the engine, with a timestamp
 	}, d, vb)
 

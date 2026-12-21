@@ -238,12 +238,12 @@ func TestSessionDialledToAPlaceThatChangedHandsDuringTheDialIsEnded(t *testing.T
 	inDial, release := make(chan struct{}), newGate()
 	t.Cleanup(release.open)
 	var calls atomic.Int32
-	dial := func(ctx context.Context, host string, port int, h rtpmidi.Handler) (Session, error) {
+	dial := func(ctx context.Context, host string, port int, opts DialOpts, h rtpmidi.Handler) (Session, error) {
 		if calls.Add(1) == 1 {
 			close(inDial)
 			release.wait() // the first attempt, A's, to :5004, takes its time
 		}
-		return dd.dial(ctx, host, port, h)
+		return dd.dial(ctx, host, port, opts, h)
 	}
 	h := start(t, Config{Dial: dial, Grace: time.Second})
 	h.fd.events <- added(endpointFor("A", 5004))
